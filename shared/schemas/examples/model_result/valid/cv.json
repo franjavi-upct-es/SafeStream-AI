@@ -1,0 +1,18 @@
+{
+  "event_id": "9e8d7c6b-5a49-4382-a716-152433425160",
+  "content_id": "7a1e2b3c-4d5e-4f60-8172-839405162738",
+  "source_event_id": "c4d5e6f7-0819-4a2b-8c3d-4e5f60718293",
+  "idempotency_key": "7a1e2b3c-4d5e-4f60-8172-839405162738:3",
+  "worker": "cv",
+  "model": {
+    "name": "safestream-cv-vit",
+    "version": "2"
+  },
+  "produced_at": "2026-10-29T16:30:00.412+00:00",
+  "latency_ms": 41.7,
+  "scores": {
+    "nsfw": 0.82,
+    "violence": 0.04
+  },
+  "schema_version": "1.0"
+}

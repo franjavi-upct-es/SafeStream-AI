@@ -1,0 +1,22 @@
+{
+  "event_id": "9e8d7c6b-5a49-4382-a716-152433425160",
+  "content_id": "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b",
+  "source_event_id": "0b9e7c6d-5f4e-4a3b-9c2d-1e0f9a8b7c6d",
+  "idempotency_key": "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b:1",
+  "worker": "nlp",
+  "model": {
+    "name": "safestream-nlp-distilbert",
+    "version": "4"
+  },
+  "produced_at": "2026-10-29T16:30:00.412+00:00",
+  "latency_ms": 41.7,
+  "scores": {
+    "toxic": 0.031,
+    "severe_toxic": 0.002,
+    "obscene": 0.011,
+    "threat": 0.001,
+    "insult": 0.017,
+    "identity_hate": 0.003
+  },
+  "schema_version": "1.0"
+}

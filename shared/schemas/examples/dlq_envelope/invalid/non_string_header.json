@@ -1,0 +1,25 @@
+{
+  "event_id": "f0e1d2c3-b4a5-4968-8776-655443322110",
+  "content_id": "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b",
+  "service": "nlp-worker",
+  "consumer_group": "safestream-nlp-worker",
+  "source": {
+    "topic": "content.raw",
+    "partition": 2,
+    "offset": 18234
+  },
+  "error": {
+    "type": "model_error",
+    "message": "CUDA out of memory"
+  },
+  "attempts": 3,
+  "original": {
+    "key_b64": "M2YyYjhjMWUtOWE0ZC00ZTZiLThmMGEtMWMyZDNlNGY1YTZi",
+    "value_b64": "eyJldmVudF9pZCI6ICIuLi4ifQ==",
+    "headers": {
+      "retries": 3
+    }
+  },
+  "failed_at": "2026-10-29T16:30:00.412+00:00",
+  "schema_version": "1.0"
+}

@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:safestream:schemas:decision",
+  "title": "Decision",
+  "description": "Final moderation verdict. Topic: content.decisions. Key: content_id. Written only by decision-engine (rule 4, ADR-0004). Carries everything needed to reproduce the verdict.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "content_id",
+    "idempotency_key",
+    "decision",
+    "reason",
+    "scores",
+    "thresholds",
+    "policy_version",
+    "model_versions",
+    "missing_workers",
+    "decided_at",
+    "schema_version"
+  ],
+  "properties": {
+    "event_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "content_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "idempotency_key": {
+      "$ref": "urn:safestream:schemas:common#/$defs/idempotency_key"
+    },
+    "decision": { "$ref": "urn:safestream:schemas:common#/$defs/decision" },
+    "reason": {
+      "description": "threshold: score bands decided. semantic_override: a similar sanctioned item raised the outcome. incomplete_results: required worker results did not arrive before the timeout.",
+      "type": "string",
+      "enum": ["threshold", "semantic_override", "incomplete_results"]
+    },
+    "category": {
+      "description": "Highest-scoring category, when any score exists.",
+      "$ref": "urn:safestream:schemas:common#/$defs/category"
+    },
+    "score": {
+      "description": "Score of `category`.",
+      "$ref": "urn:safestream:schemas:common#/$defs/probability"
+    },
+    "scores": {
+      "description": "Merged per-category scores the policy saw. Empty when no model result arrived.",
+      "$ref": "urn:safestream:schemas:common#/$defs/score_map"
+    },
+    "semantic_match": {
+      "description": "Present when reason is semantic_override.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["content_id", "similarity", "category"],
+      "properties": {
+        "content_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+        "similarity": { "type": "number", "minimum": -1, "maximum": 1 },
+        "category": { "$ref": "urn:safestream:schemas:common#/$defs/category" }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["review", "block"],
+      "properties": {
+        "review": {
+          "$ref": "urn:safestream:schemas:common#/$defs/probability"
+        },
+        "block": { "$ref": "urn:safestream:schemas:common#/$defs/probability" }
+      }
+    },
+    "policy_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "model_versions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["worker", "name", "version"],
+        "properties": {
+          "worker": { "$ref": "urn:safestream:schemas:common#/$defs/worker" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "version": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      }
+    },
+    "missing_workers": {
+      "description": "Required workers whose results were absent at decision time.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "urn:safestream:schemas:common#/$defs/worker" }
+    },
+    "decided_at": { "$ref": "urn:safestream:schemas:common#/$defs/timestamp" },
+    "schema_version": { "const": "1.0" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "reason": { "const": "semantic_override" } } },
+      "then": { "required": ["semantic_match"] },
+      "else": { "not": { "required": ["semantic_match"] } }
+    },
+    {
+      "if": { "properties": { "reason": { "const": "incomplete_results" } } },
+      "then": {
+        "properties": {
+          "decision": { "const": "review_required" },
+          "missing_workers": { "minItems": 1 }
+        }
+      }
+    }
+  ]
+}

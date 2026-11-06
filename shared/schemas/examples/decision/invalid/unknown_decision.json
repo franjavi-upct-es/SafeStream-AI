@@ -1,0 +1,37 @@
+{
+  "event_id": "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6",
+  "content_id": "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b",
+  "idempotency_key": "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b:1",
+  "decision": "quarantine",
+  "reason": "threshold",
+  "category": "toxic",
+  "score": 0.031,
+  "scores": {
+    "toxic": 0.031,
+    "severe_toxic": 0.002,
+    "obscene": 0.011,
+    "threat": 0.001,
+    "insult": 0.017,
+    "identity_hate": 0.003
+  },
+  "thresholds": {
+    "review": 0.35,
+    "block": 0.75
+  },
+  "policy_version": "2026.10.1",
+  "model_versions": [
+    {
+      "worker": "nlp",
+      "name": "safestream-nlp-distilbert",
+      "version": "4"
+    },
+    {
+      "worker": "embedding",
+      "name": "safestream-embed-minilm",
+      "version": "1"
+    }
+  ],
+  "missing_workers": [],
+  "decided_at": "2026-10-29T16:30:00.412+00:00",
+  "schema_version": "1.0"
+}

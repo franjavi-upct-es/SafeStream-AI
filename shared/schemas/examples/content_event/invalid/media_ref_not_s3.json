@@ -1,0 +1,16 @@
+{
+  "event_id": "c4d5e6f7-0819-4a2b-8c3d-4e5f60718293",
+  "content_id": "7a1e2b3c-4d5e-4f60-8172-839405162738",
+  "content_type": "image",
+  "source": "image-dataset",
+  "occurred_at": "2026-10-29T16:30:00.412+00:00",
+  "idempotency_key": "7a1e2b3c-4d5e-4f60-8172-839405162738:3",
+  "payload": {
+    "media_ref": "http://minio:9000/raw-media/x.png",
+    "metadata": {
+      "dataset": "synthetic",
+      "mime_type": "image/png"
+    }
+  },
+  "schema_version": "1.0"
+}

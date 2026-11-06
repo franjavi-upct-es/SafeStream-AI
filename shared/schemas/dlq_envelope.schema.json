@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:safestream:schemas:dlq_envelope",
+  "title": "DLQEnvelope",
+  "description": "A message a consumer could not process after its retries. Topic: content.dlq. Key: original key when present. The original bytes are kept base64-encoded so that malformed messages survive intact and can be replayed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "service",
+    "consumer_group",
+    "source",
+    "error",
+    "attempts",
+    "original",
+    "failed_at",
+    "schema_version"
+  ],
+  "properties": {
+    "event_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "content_id": {
+      "description": "Present when the original message could be parsed far enough to read it.",
+      "$ref": "urn:safestream:schemas:common#/$defs/uuid"
+    },
+    "service": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "consumer_group": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["topic", "partition", "offset"],
+      "properties": {
+        "topic": { "type": "string", "minLength": 1, "maxLength": 249 },
+        "partition": { "type": "integer", "minimum": 0 },
+        "offset": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message", "type"],
+      "properties": {
+        "type": {
+          "description": "Failure class, e.g. schema_validation, deserialization, model_error, timeout, dependency_unavailable.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "message": { "type": "string", "maxLength": 4000 }
+      }
+    },
+    "attempts": { "type": "integer", "minimum": 1 },
+    "original": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value_b64", "headers"],
+      "properties": {
+        "key_b64": { "type": ["string", "null"], "contentEncoding": "base64" },
+        "value_b64": { "type": "string", "contentEncoding": "base64" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "failed_at": { "$ref": "urn:safestream:schemas:common#/$defs/timestamp" },
+    "schema_version": { "const": "1.0" }
+  }
+}

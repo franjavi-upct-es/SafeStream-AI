@@ -1,37 +1,42 @@
-# pyproject.toml
-# Tooling-only manifest for the repository. Each service still installs its
-# own runtime requirements through requirements.txt; this file gives ruff,
-# mypy and pytest a single, consistent config to read from.
-
 [project]
 name = "safestream-ai"
-version = "1.0.0"
+version = "2.0.0.dev0"
 requires-python = ">=3.12"
 dependencies = []
 
+[tool.uv]
+package = false
+
 [tool.uv.workspace]
-members = ["services/inference", "services/producer"]
+# Service are added here as they are built (see ROADMAP.md).
+members = ["shared/python"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3.3",
+  "pytest_asyncio>=0.24.0",
+  "ruff>=0.7.0",
+  "mypy>=1.13.0",
+  "httpx>=0.27.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["shared/python/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_score = "function"
+addopts = "-ra --strict-markers"
+markers = ["integration: needs the Docker Compose `code` profile running"]
 
 [tool.ruff]
 line-length = 80
 target-version = "py312"
 extend-exclude = [
   ".venv",
-  "**/__pycache__",
+  "**/__pychache__",
   "**/.pytest_cache",
-  "services/dashboard/node_modules",
-  "services/dashboard/dist",
-  "services/producer/data",
+  "ui/node_modules",
+  "ui/dist",
 ]
-
-[tool.pytest.ini_options]
-testpaths = ["services/inference/tests", "services/producer/tests"]
-pythonpath = [
-    "services/inference/src",
-    "services/producer/src",
-]
-asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff.lint]
 select = [
@@ -43,17 +48,12 @@ select = [
   "SIM", # flake8-simplify
 ]
 ignore = [
-  "E501",   # line length is enforced by formatter; ruff still warns when impossible
-  "B008",   # FastAPI's Depends() default uses function calls intentionally
-  "SIM105", # contextlib.suppress vs try/except is a style preference
+  "E501", # long lines are left to the formatter
+  "B008", # FastAPI's Depends() default uses function calls intentionally
 ]
 
-[tool.ruff.lint.per-file-ignores]
-"services/*/tests/**/*.py" = [
-  "B011", # asserts in tests are fine
-  "F401", # unused-import noise during fixture imports
-]
-"**/conftest.py" = ["F401"]
+[tool.ruff.lint.isort]
+known-first-party = ["safestream_common"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -62,15 +62,7 @@ line-ending = "lf"
 
 [tool.mypy]
 python_version = "3.12"
-strict = false # we'll tighten this incrementally
-warn_unused_ignores = true
-warn_return_any = true
+strict = true
 ignore_missing_imports = true
-exclude = [
-  "services/inference/tests/",
-  "services/producer/tests/",
-  "services/dashboard/",
-]
-
-[dependency-groups]
-dev = ["pytest>=8.3.3", "pytest-asyncio>=0.24.0"]
+packages = ["safestream_common"]
+mypy_path = "shared/python"

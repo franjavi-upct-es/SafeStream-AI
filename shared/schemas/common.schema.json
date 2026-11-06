@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:safestream:schemas:common",
+  "title": "SafeStream common definitions",
+  "description": "Reusable definitions referenced by every event schema. Changing a definition here changes every schema that references it: bump the schema_version of each affected schema (project rule 3).",
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "timestamp": {
+      "description": "RFC 3339 timestamp with an explicit offset.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "idempotency_key": {
+      "description": "`<content_id>:<content_version>`. Stable across retries and replays of the same content revision.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,9}$"
+    },
+    "content_type": {
+      "type": "string",
+      "enum": ["text", "image"]
+    },
+    "source": {
+      "type": "string",
+      "enum": ["jigsaw", "image-dataset", "api"]
+    },
+    "s3_uri": {
+      "type": "string",
+      "pattern": "^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/.+$",
+      "maxLength": 1024
+    },
+    "worker": {
+      "type": "string",
+      "enum": ["nlp", "cv", "embedding"]
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["allow", "review_required", "block"]
+    },
+    "category": {
+      "description": "Moderation category or label name, snake_case.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "probability": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "score_map": {
+      "description": "Category name to probability.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/category" },
+      "additionalProperties": { "$ref": "#/$defs/probability" }
+    },
+    "model_ref": {
+      "description": "A model as resolved through the MLflow registry.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    }
+  }
+}

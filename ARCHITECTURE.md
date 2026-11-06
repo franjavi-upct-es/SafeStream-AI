@@ -1,0 +1,250 @@
+# SafeStream AI Architecture — Next Version
+
+**Version:** v2.0-next  
+**Status:** Proposed baseline  
+**Scope:** Local Docker Compose development, production-ready service
+boundaries, omnichannel text/image moderation.
+
+## 1. Goals and Constraints
+
+- Real-time moderation of text and image UGC.
+- Decoupled ingestion, inference, decisioning, persistence, and audit UI.
+- Local-first reproducible deployment with Docker Compose.
+- Production path to Kubernetes or managed services without redesign.
+- DSA-friendly auditability: immutable decisions, human review records,
+  retention controls.
+- Target local SLO baseline: text event-to-decision p95 ≤ 800 ms; image p95 ≤
+  1500 ms on CPU; WebSocket push ≤ 1 s after decision.
+
+## 2. High-Level Architecture
+
+```mermaid
+flowchart LR
+  A[Ingestion Producer / API Ingest] --> B[(Kafka / Redpanda)]
+  B --> C[NLP Worker]
+  B --> D[CV Worker]
+  B --> E[Embedding Worker]
+  C --> F[Decision Engine]
+  D --> F
+  E --> F
+  F --> G[(PostgreSQL)]
+  F --> H[(Qdrant)]
+  F --> I[(Redis Pub/Sub)]
+  F --> J[Audit Service]
+  I --> K[FastAPI WebSocket Gateway]
+  K --> L[React Audit UI]
+  G --> M[MLOps Analytics]
+  B -.-> |content.ground_truth| M
+  H --> N[Semantic Search API]
+  O[(MinIO / S3)] --> D
+  D --> O
+```
+
+## 3. Recommended Component Configuration
+
+| Concern          | Next-version choice                                                       | Rationale                                                             |
+| ---------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Event backbone   | Kafka API compatible: Redpanda locally, Kafka/MSK/Confluent in production | Replayable streams, partitioning, high throughput, ecosystem maturity |
+| Vector DB        | Qdrant                                                                    | Strong filtering, payload indexes, production maturity                |
+| Metadata DB      | PostgreSQL                                                                | Transactional audit records and relational reporting                  |
+| Object storage   | MinIO locally, S3 in production                                           | Store raw/quarantined images, not blobs in Kafka/Postgres             |
+| Cache/rate limit | Redis                                                                     | API rate limiting, WebSocket fan-out, short-lived result cache        |
+| API              | FastAPI + Uvicorn/Gunicorn                                                | ASGI, async I/O, OpenAPI                                              |
+| UI               | React + Vite + TailwindCSS                                                | Fast audit workflows and typed API integration                        |
+| Model registry   | MLflow                                                                    | Versioning, metrics, promotion gates                                  |
+| Observability    | OpenTelemetry Collector + Prometheus + Grafana + Loki + Tempo             | Metrics, logs and traces in one Grafana UI (ADR-0008)                 |
+
+## 4. Service Responsibilities
+
+- **ingestion-producer:** simulates Jigsaw/image streams; uploads images to
+  MinIO; publishes `content.raw` and, when the source has labels,
+  `content.ground_truth`.
+- **api-gateway:** REST ingestion, search, audit, metrics, API-key auth, rate
+  limiting.
+- **nlp-worker:** consumes text events, runs fine-tuned DistilBERT, emits
+  `content.nlp.results`.
+- **cv-worker:** consumes image references, fetches from MinIO, runs ViT/CNN,
+  emits `content.cv.results`.
+- **embedding-worker:** creates SentenceTransformer embeddings and upserts
+  Qdrant records.
+- **decision-engine:** joins NLP/CV/embedding results by `content_id`, applies
+  policy thresholds, writes `content.decisions`.
+- **audit-service:** stores human review actions and exposes audit evidence.
+- **websocket-gateway:** subscribes to Redis pub/sub or decision topic and
+  pushes live updates.
+- **ui:** triage, semantic search, MLOps dashboards.
+
+Every Python service builds on the shared library `safestream_common`
+(`shared/python/`): environment settings, JSON logging, OpenTelemetry setup,
+contract models, the contract-enforcing Kafka producer, and the
+`/healthz`/`/readyz` router.
+
+## 5. Event Contracts
+
+All events are JSON Schema validated and versioned. The schemas in
+`shared/schemas/*.schema.json` (draft 2020-12) are the source of truth; the
+Pydantic models in `safestream_common.schemas` mirror them, and CI proves they
+agree on every example in `shared/schemas/examples/` (ADR-0011).
+
+| Schema          | Topic(s)                                                                 | Written by                      |
+| --------------- | ------------------------------------------------------------------------ | ------------------------------- |
+| `content_event` | `content.raw`                                                            | ingestion-producer, api-gateway |
+| `model_result`  | `content.nlp.results`, `content.cv.results`, `content.embedding.results` | the matching worker             |
+| `decision`      | `content.decisions`                                                      | decision-engine only (ADR-0004) |
+| `audit_event`   | `content.audit`                                                          | audit-service                   |
+| `dlq_envelope`  | `content.dlq`                                                            | any consumer, after retries     |
+| `ground_truth`  | `content.ground_truth`                                                   | ingestion-producer (ADR-0009)   |
+
+Content event shape (`content_event` 1.0):
+
+```json
+{
+  "event_id": "uuid",
+  "content_id": "uuid",
+  "content_type": "text|image",
+  "source": "jigsaw|image-dataset|api",
+  "occurred_at": "RFC 3339 with offset",
+  "idempotency_key": "content_id:version",
+  "payload": {
+    "text": "required for text, forbidden for image",
+    "media_ref": "s3://bucket/key — required for image, forbidden for text",
+    "metadata": {}
+  },
+  "schema_version": "1.0"
+}
+```
+
+Ground-truth labels never travel in `content.raw`; they go to
+`content.ground_truth`, which only MLOps analytics consumes (ADR-0009).
+
+Topics:
+
+- `content.raw`
+- `content.nlp.results`
+- `content.cv.results`
+- `content.embedding.results`
+- `content.decisions`
+- `content.audit`
+- `content.dlq`
+- `content.ground_truth`
+
+Kafka message conventions:
+
+- Key: `content_id` (DLQ envelopes for unparseable messages may have no key).
+- Headers: `schema`, `schema_version`, `idempotency_key` (when the schema has
+  one), and W3C `traceparent` / `tracestate`.
+- Value: UTF-8 JSON; optional fields are omitted, never `null`, except
+  `dlq_envelope.original.key_b64`.
+
+Reliability rules:
+
+- Partition by `content_id`.
+- Producers validate against the schema before sending; invalid events never
+  reach Kafka.
+- Consumer idempotency by `idempotency_key` (results: by
+  `(idempotency_key, worker)`).
+- Retry with exponential backoff.
+- Failed events go to `content.dlq` with failure reason and the original bytes.
+- Decision engine waits for required results with a configurable timeout;
+  incomplete events are marked `review_required`.
+- Breaking schema changes bump `schema_version`; consumers accept the previous
+  major version for one release (ADR-0011).
+
+## 6. Decision Policy
+
+Configurable policy bands:
+
+- `score < 0.35`: allow.
+- `0.35 ≤ score < 0.75`: human review.
+- `score ≥ 0.75`: block/quarantine.
+- Semantic similarity above threshold overrides to `review_required` or `block`
+  depending on category severity.
+- Every decision stores model versions, thresholds, scores, and policy version.
+
+## 7. Storage Model
+
+**PostgreSQL tables:** `content_events`, `model_results`, `decisions`,
+`audit_reviews`, `api_clients`, `model_versions`, `policy_versions`.
+
+**Qdrant collection:** `moderated_content_embeddings` with payload:
+`content_id`, `category`, `decision`, `created_at`, `source`, `policy_version`.
+
+**MinIO buckets:** `raw-media`, `quarantine`, `exports`.
+
+**Redis:** rate-limit counters, WebSocket fan-out, short-lived decision cache.
+
+## 8. API and Real-Time Interfaces
+
+- `POST /v1/moderate` — synchronous moderation for B2B clients.
+- `POST /v1/ingest` — asynchronous ingestion.
+- `GET /v1/decisions/{content_id}` — decision lookup.
+- `GET /v1/search?q=` — semantic search via Qdrant.
+- `GET /v1/metrics/summary` — MLOps summary.
+- `WS /ws/stream` — live decision stream; use `wss://` in production and
+  `VITE_WS_URL` in the UI.
+- `GET /healthz` (liveness) and `GET /readyz` (readiness, 503 with per-check
+  status) — on every service, including workers.
+
+Security:
+
+- API keys with scopes: `ingest`, `read`, `audit`, `admin`.
+- Auditor RBAC: `viewer`, `auditor`, `supervisor`, `admin`.
+- Redis-backed rate limiting.
+- Secrets via environment variables or Docker secrets; never committed.
+- Immutable audit records; retention and PII-redaction policy per deployment.
+
+## 9. Observability and MLOps
+
+- OpenTelemetry traces across ingestion → inference → decision → WebSocket;
+  context crosses Kafka in message headers.
+- Services export OTLP to an OpenTelemetry Collector, which routes traces to
+  Tempo, metrics to Prometheus and logs to Loki (ADR-0008).
+- Structured JSON logs carry `service`, `trace_id` and `span_id` for
+  log-to-trace correlation.
+- Prometheus metrics: throughput, latency p50/p95/p99, DLQ count, model score
+  distribution, false-positive/negative rates.
+- Grafana dashboards: triage volume, confusion matrix, data drift, model
+  latency.
+- MLflow: model registry, training metrics, promotion gates.
+- Drift triggers: PSI/KS tests on score and feature distributions; retraining
+  recommendation when thresholds are exceeded.
+
+## 10. Local Docker Compose Baseline
+
+Profiles: `core`, `ml`, `observability`, `dev`.
+
+Services: `redpanda`, `postgres`, `qdrant`, `redis`, `minio`, `api-gateway`,
+`ingestion-producer`, `nlp-worker`, `cv-worker`, `embedding-worker`,
+`decision-engine`, `audit-service`, `websocket-gateway`, `ui`, and optional
+`otel-collector`, `prometheus`, `grafana`, `loki`, `tempo`, `mlflow`.
+
+All services must define health checks and resource limits. Kafka/Redpanda
+topics are created by an idempotent init container or script.
+
+## 11. Architecture Decisions
+
+Full records live in [`docs/adr/`](docs/adr/README.md).
+
+- **ADR-0001:** Standardize on Kafka API instead of keeping RabbitMQ/Kafka
+  optional. ([ADR-0001](docs/adr/0001-kafka-api-backbone.md))
+- **ADR-0002:** Use Qdrant as the vector database; ChromaDB is dev-only or
+  excluded. ([ADR-0002](docs/adr/0002-qdrant-vector-db.md))
+- **ADR-0003:** Add MinIO/S3 for media storage.
+  ([ADR-0003](docs/adr/0003-object-storage-for-media.md))
+- **ADR-0004:** Add a dedicated decision engine; do not let individual workers
+  publish final verdicts.
+  ([ADR-0004](docs/adr/0004-dedicated-decision-engine.md))
+- **ADR-0005:** Use Redis for rate limiting and WebSocket fan-out.
+  ([ADR-0005](docs/adr/0005-redis-rate-limit-and-fanout.md))
+- **ADR-0006:** Use MLflow and OpenTelemetry from the first next-version release.
+  ([ADR-0006](docs/adr/0006-mlflow-and-otel-from-first-release.md))
+- **ADR-0007:** Remove the v1 code base rather than migrate it in place.
+  ([ADR-0007](docs/adr/0007-remove-v1-legacy-code.md))
+- **ADR-0008:** Grafana Tempo is the trace backend.
+  ([ADR-0008](docs/adr/0008-trace-backend-grafana-tempo.md))
+- **ADR-0009 (proposed):** Ground truth travels on `content.ground_truth`.
+  ([ADR-0009](docs/adr/0009-ground-truth-topic.md))
+- **ADR-0010 (proposed):** Synthetic images locally; real datasets mounted at
+  runtime. ([ADR-0010](docs/adr/0010-synthetic-image-fixtures.md))
+- **ADR-0011 (proposed):** JSON Schema is the contract source of truth.
+  ([ADR-0011](docs/adr/0011-json-schema-contracts.md))

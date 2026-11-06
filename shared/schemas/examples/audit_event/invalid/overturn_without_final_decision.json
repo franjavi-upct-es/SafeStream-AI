@@ -1,0 +1,12 @@
+{
+  "event_id": "a0b1c2d3-e4f5-4a6b-8c7d-8e9f0a1b2c3d",
+  "content_id": "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b",
+  "decision_event_id": "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6",
+  "action": "overturn",
+  "reviewer": {
+    "id": "rev_000142",
+    "role": "auditor"
+  },
+  "occurred_at": "2026-10-29T16:41:09+02:00",
+  "schema_version": "1.0"
+}

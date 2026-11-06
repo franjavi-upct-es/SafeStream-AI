@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:safestream:schemas:content_event",
+  "title": "ContentEvent",
+  "description": "A piece of user-generated content entering the pipeline. Topic: content.raw. Key: content_id. Never carries ground-truth labels (see ADR-0009).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "content_id",
+    "content_type",
+    "source",
+    "occurred_at",
+    "idempotency_key",
+    "payload",
+    "schema_version"
+  ],
+  "properties": {
+    "event_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "content_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "content_type": {
+      "$ref": "urn:safestream:schemas:common#/$defs/content_type"
+    },
+    "source": { "$ref": "urn:safestream:schemas:common#/$defs/source" },
+    "occurred_at": { "$ref": "urn:safestream:schemas:common#/$defs/timestamp" },
+    "idempotency_key": {
+      "$ref": "urn:safestream:schemas:common#/$defs/idempotency_key"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 20000 },
+        "media_ref": { "$ref": "urn:safestream:schemas:common#/$defs/s3_uri" },
+        "metadata": {
+          "description": "Free-form, source-specific attributes (language hint, channel, upstream id). Must not contain labels.",
+          "type": "object"
+        }
+      }
+    },
+    "schema_version": { "const": "1.0" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "content_type": { "const": "text" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "required": ["text"],
+            "not": { "required": ["media_ref"] }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "content_type": { "const": "image" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "required": ["media_ref"],
+            "not": { "required": ["text"] }
+          }
+        }
+      }
+    }
+  ]
+}

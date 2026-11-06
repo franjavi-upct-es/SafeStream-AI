@@ -1,7 +1,7 @@
 # .github/workflows/ci.yml
-# Runs on every push and PR. Three independent jobs (one per service) so a
-# failure in one doesn't mask issues in another and the dashboard pipeline
-# isn't waiting on the slow torch install.
+# Runs on every push to main and every pull request. Each job runs the same
+# `make` targets a developer runs locally, so CI and laptops cannot drift.
+# Jobs are added per service as they land (see ROADMAP.md).
 
 name: CI
 
@@ -11,147 +11,74 @@ on:
   pull_request:
     branches: [main]
 
-# Cancel superseded runs of the same PR/branch.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
-  # Pin Python and Node so all jobs agree.
   PYTHON_VERSION: "3.12"
-  NODE_VERSION: "20"
+  # Must be able to read uv.lock (lock revision 3 needs uv >= 0.6).
+  UV_VERSION: "0.11.32"
 
 jobs:
-  # ---------------------------------------------------------------------
-  # Inference: lint + type-check (light) + 47 unit tests.
-  # The full ML stack (torch, transformers) is NOT installed here — the
-  # tests stub it. We install the base deps + the dev group only, which
-  # keeps the job under a minute.
-  # ---------------------------------------------------------------------
-  inference:
-    name: Inference (Python)
+  # -----------------------------------------------------------------------
+  # Contracts: JSON Schemas are valid draft 2020-12, fixtures behave as
+  # labelled, and the Pydantic mirrors agree with the schemas (ADR-0011).
+  # -----------------------------------------------------------------------
+  contracts:
+    name: Contracts (JSON Schema)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: services/inference
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@v5
         with:
-          version: "0.5.4"
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Sync (no ML extras, dev group only)
-        run: uv sync --frozen --no-install-project --group dev
+      - name: Sync workspace
+        run: make sync
 
-      - name: Lint (ruff)
-        working-directory: .
-        run: uv run --project services/inference ruff check services/inference
+      - name: Validate schemas and examples
+        run: make schemas-check
 
-      - name: Tests (pytest)
-        run: uv run --no-sync pytest -ra
-
-  # ---------------------------------------------------------------------
-  # Producer: lighter than inference; full deps fit fast.
-  # ---------------------------------------------------------------------
-  producer:
-    name: Producer (Python)
+  # -----------------------------------------------------------------------
+  # Python: lint, strict type-check and unit tests for the shared library.
+  # -----------------------------------------------------------------------
+  python:
+    name: Python (lint, types, unit tests)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: services/producer
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@v5
         with:
-          version: "0.5.4"
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Sync
-        run: uv sync --frozen --group dev
+      - name: Sync workspace
+        run: make sync
 
-      - name: Lint (ruff)
-        working-directory: .
-        run: uv run --project services/producer ruff check services/producer
-
-      - name: Tests (pytest)
-        run: uv run --no-sync pytest -ra
-
-  # ---------------------------------------------------------------------
-  # Dashboard: type-check + vitest + production build (no e2e).
-  # ---------------------------------------------------------------------
-  dashboard:
-    name: Dashboard (Node)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: services/dashboard
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: services/dashboard/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+      - name: Lint
+        run: make lint
 
       - name: Type-check
-        run: npm run type-check
+        run: make typecheck
 
-      - name: Tests (vitest)
-        run: npm test
+      - name: Unit tests
+        run: make test
 
-      - name: Production build
-        run: npm run build
-
-  # ---------------------------------------------------------------------
-  # Docker images: multi-arch build for amd64 + arm64. Runs only on main
-  # pushes (PRs build on amd64 only as a smoke test via the `services`
-  # build target — kept here as a sanity check that the Dockerfiles still
-  # work end-to-end with the lockfiles).
-  # ---------------------------------------------------------------------
-  images:
-    name: Docker images (multi-arch smoke test)
-    runs-on: ubuntu-latest
-    needs: [inference, producer, dashboard]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - service: producer
-            context: .
-            dockerfile: services/producer/Dockerfile
-          - service: dashboard
-            context: services/dashboard
-            dockerfile: services/dashboard/Dockerfile
-        # Inference is omitted from the matrix because torch wheels for arm64
-        # aren't published on the CPU index we use; production deploys would
-        # build that one separately. See infra/notes/multi-arch.md.
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build (amd64 + arm64, no push)
-        uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: false
-          cache-from: type=gha,scope=${{ matrix.service }}
-          cache-to: type=gha,scope=${{ matrix.service }},mode=max
+      - name: Wheel ships the JSON Schemas
+        run: |
+          uv build --package safestream-common --wheel --out-dir dist
+          python -m zipfile -l dist/safestream_common-*.whl \
+            | grep -q "safestream_common/_schemas/content_event.schema.json"

@@ -1,0 +1,22 @@
+{
+  "event_id": "f0e1d2c3-b4a5-4968-8776-655443322110",
+  "service": "nlp-worker",
+  "consumer_group": "safestream-nlp-worker",
+  "source": {
+    "topic": "content.raw",
+    "partition": 2,
+    "offset": 18234
+  },
+  "error": {
+    "type": "deserialization",
+    "message": "Expecting value: line 1 column 1"
+  },
+  "attempts": 1,
+  "original": {
+    "key_b64": null,
+    "value_b64": "bm90IGpzb24=",
+    "headers": {}
+  },
+  "failed_at": "2026-10-29T16:30:00.412+00:00",
+  "schema_version": "1.0"
+}

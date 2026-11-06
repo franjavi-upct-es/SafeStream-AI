@@ -1,0 +1,16 @@
+{
+  "event_id": "b7c8d9e0-f1a2-4b3c-8d4e-5f6a7b8c9d0e",
+  "content_id": "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b",
+  "source": "jigsaw",
+  "taxonomy": "jigsaw_toxic_comment",
+  "labels": {
+    "toxic": 2,
+    "severe_toxic": 0,
+    "obscene": 0,
+    "threat": 0,
+    "insult": 0,
+    "identity_hate": 0
+  },
+  "occurred_at": "2026-10-29T16:30:00Z",
+  "schema_version": "1.0"
+}

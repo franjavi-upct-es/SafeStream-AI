@@ -220,9 +220,21 @@ node_modules/
 dist/
 .vite/
 
-# Datasets (kept out of version control - see services/producer/data/README.md)
-services/producer/data/jigsaw/
-services/producer/data/*.zip
+# Datasets, model weights and local object storage - never committed
+# (rule 2: use MLflow / MinIO instead). Mount datasets at runtime.
+/data/
+/datasets/
+*.zip
+*.parquet
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+mlruns/
+
+# TypeScript incremental build state
+*.tsbuildinfo
 
 # SQL configuration
 .sqllsrc.json

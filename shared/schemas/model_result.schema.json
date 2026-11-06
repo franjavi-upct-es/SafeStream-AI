@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:safestream:schemas:model_result",
+  "title": "ModelResult",
+  "description": "Output of one inference worker for one content event. Topics: content.nlp.results, content.cv.results, content.embedding.results. Key: content_id. A result is never a verdict (rule 4). Consumers deduplicate on (idempotency_key, worker).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "content_id",
+    "source_event_id",
+    "idempotency_key",
+    "worker",
+    "model",
+    "produced_at",
+    "latency_ms",
+    "schema_version"
+  ],
+  "properties": {
+    "event_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "content_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "source_event_id": {
+      "description": "event_id of the content event this result was computed from.",
+      "$ref": "urn:safestream:schemas:common#/$defs/uuid"
+    },
+    "idempotency_key": {
+      "description": "Copied unchanged from the source content event.",
+      "$ref": "urn:safestream:schemas:common#/$defs/idempotency_key"
+    },
+    "worker": { "$ref": "urn:safestream:schemas:common#/$defs/worker" },
+    "model": { "$ref": "urn:safestream:schemas:common#/$defs/model_ref" },
+    "produced_at": { "$ref": "urn:safestream:schemas:common#/$defs/timestamp" },
+    "latency_ms": {
+      "description": "Wall-clock inference time inside the worker.",
+      "type": "number",
+      "minimum": 0
+    },
+    "scores": {
+      "description": "Per-category probabilities. Required for nlp and cv workers.",
+      "$ref": "urn:safestream:schemas:common#/$defs/score_map",
+      "minProperties": 1
+    },
+    "neighbours": {
+      "description": "Nearest previously moderated items from Qdrant, best first. Required for the embedding worker; may be empty.",
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["content_id", "similarity", "category", "decision"],
+        "properties": {
+          "content_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+          "similarity": { "type": "number", "minimum": -1, "maximum": 1 },
+          "category": {
+            "$ref": "urn:safestream:schemas:common#/$defs/category"
+          },
+          "decision": {
+            "$ref": "urn:safestream:schemas:common#/$defs/decision"
+          }
+        }
+      }
+    },
+    "schema_version": { "const": "1.0" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "worker": { "enum": ["nlp", "cv"] } } },
+      "then": { "required": ["scores"], "not": { "required": ["neighbours"] } }
+    },
+    {
+      "if": { "properties": { "worker": { "const": "embedding" } } },
+      "then": { "required": ["neighbours"], "not": { "required": ["scores"] } }
+    }
+  ]
+}

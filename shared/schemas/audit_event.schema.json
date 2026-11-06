@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:safestream:schemas:audit_event",
+  "title": "AuditEvent",
+  "description": "A human review on a decision. Topic: content.audit. Key: content_id. Immutable once published; corrections are new events.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "content_id",
+    "decision_event_id",
+    "action",
+    "reviewer",
+    "occurred_at",
+    "schema_version"
+  ],
+  "properties": {
+    "event_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "content_id": { "$ref": "urn:safestream:schemas:common#/$defs/uuid" },
+    "decision_event_id": {
+      "description": "event_id of the decision being reviewed.",
+      "$ref": "urn:safestream:schemas:common#/$defs/uuid"
+    },
+    "action": {
+      "description": "confirm: decision upheld. overturn: replaced by final_decision. escalate: handed to a supervisor.",
+      "type": "string",
+      "enum": ["confirm", "overturn", "escalate"]
+    },
+    "final_decision": {
+      "$ref": "urn:safestream:schemas:common#/$defs/decision"
+    },
+    "reviewer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role"],
+      "properties": {
+        "id": {
+          "description": "Opaque reviewer identifier. Never an email or a name (PII).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "enum": ["viewer", "auditor", "supervisor", "admin"]
+        }
+      }
+    },
+    "note": { "type": "string", "maxLength": 2000 },
+    "occurred_at": { "$ref": "urn:safestream:schemas:common#/$defs/timestamp" },
+    "schema_version": { "const": "1.0" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "action": { "const": "overturn" } } },
+      "then": { "required": ["final_decision"] },
+      "else": { "not": { "required": ["final_decision"] } }
+    }
+  ]
+}
