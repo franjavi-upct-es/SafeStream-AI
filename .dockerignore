@@ -1,0 +1,21 @@
+# .dockerignore
+# Build contexts rooted at the repository only need sources, schemas and the
+# lockfile. Keep local state, secrets and data out of every image.
+.git
+.github
+.venv
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+.env
+.env.*
+!.env.example
+/data
+/datasets
+dist
+**/node_modules
+**/*.tsbuildinfo
+docs
+tests

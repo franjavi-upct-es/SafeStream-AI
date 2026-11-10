@@ -79,6 +79,28 @@ class KafkaSettings(BaseSettings):
         return self
 
 
+class ObjectStorageSettings(BaseSettings):
+    """S3-compatible object storage: MinIO locally, S3 in production.
+
+    `endpoint_url` is required for MinIO and must be left unset for AWS S3.
+    Credentials are always explicit; services never fall back to ambient AWS
+    credentials, so a misconfigured local stack fails fast instead of reaching
+    a real account.
+    """
+
+    model_config = SettingsConfigDict(**_BASE_CONFIG, env_prefix="S3_")
+
+    endpoint_url: str | None = None
+    region: str = Field(min_length=1)
+    access_key_id: SecretStr
+    secret_access_key: SecretStr
+    bucket_raw_media: str = "raw-media"
+    bucket_quarantine: str = "quarantine"
+    bucket_exports: str = "exports"
+    # MinIO needs path-style addressing (http://minio:9000/bucket/key)
+    force_path_style: bool = True
+
+
 class TopicSettings(BaseSettings):
     """Topic names (ARCHITECTURE.md section 5). Override with TOPIC_<NAME>."""
 

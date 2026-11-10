@@ -49,6 +49,8 @@ class ProducerBackend(Protocol):
         headers: KafkaHeaders | None = None,
     ) -> Any: ...
 
+    async def partitions_for(self, topic: str) -> set[int]: ...
+
 
 def message_key(event: Contract) -> bytes | None:
     """Partition key: the event's `content_id`, when it has one."""
@@ -99,6 +101,17 @@ class ContractProducer:
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.stop()
+
+    async def topic_ready(self, topic: str) -> bool:
+        """Readiness probe: started, broker reachable, and `topic`exists.
+
+        Fetches metadata, so it fails when the broker is down or the topic
+        was never created (auto-creation is disabled by design).
+        """
+        if not self._started:
+            return False
+        partitions = await self._backend.partitions_for(topic)
+        return bool(partitions)
 
     async def publish(self, topic: str, event: Contract) -> None:
         """Validate and publish `event` to `topic`.

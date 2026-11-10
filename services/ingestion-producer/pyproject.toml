@@ -1,0 +1,28 @@
+# services/ingestion-producer/pyproject.toml
+# ingestion-producer: streams synthetic or mounted datasets into Kafka
+# (content.raw, content.ground_truth) and uploads images to object storage.
+
+[project]
+name = "safestream-ingestion-producer"
+version = "0.1.0"
+description = "SafeStream AI ingestion producer"
+requires-python = ">=3.12"
+dependencies = [
+  "safestream-common",            # shared contracts and service plumbing
+  "boto3>=1.35,<2",               # S3 API client for MinIO locally and S3 in production
+  "pillow>=11.0,<12",             # synthetic image generation (ADR-0010)
+  "uvicorn>=0.32,<1",             # ASGI server for the health endpoints
+]
+
+[project.scripts]
+ingestion-producer = "ingestion_producer.__main__:main"
+
+[tool.uv.sources]
+safestream-common = { workspace = true }
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ingestion_producer"]

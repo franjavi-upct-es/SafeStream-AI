@@ -1,3 +1,9 @@
+# pyproject.toml
+# Workspace root for SafeStream AI v2. This manifest is tooling-only: it
+# declares the uv workspace members and gives ruff, mypy and pytest a single,
+# consistent configuration. Runtime dependencies live in each member's own
+# pyproject.toml (shared/python, services/*).
+
 [project]
 name = "safestream-ai"
 version = "2.0.0.dev0"
@@ -8,35 +14,35 @@ dependencies = []
 package = false
 
 [tool.uv.workspace]
-# Service are added here as they are built (see ROADMAP.md).
-members = ["shared/python"]
+# Services are added here as they are built (see ROADMAP.md).
+members = ["shared/python", "services/ingestion-producer"]
 
 [dependency-groups]
 dev = [
   "pytest>=8.3.3",
-  "pytest_asyncio>=0.24.0",
+  "pytest-asyncio>=0.24.0",
   "ruff>=0.7.0",
   "mypy>=1.13.0",
   "httpx>=0.27.0",
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["shared/python/tests"]
+testpaths = [
+  "shared/python/tests",
+  "services/ingestion-producer/tests",
+  "tests/integration",
+]
 asyncio_mode = "auto"
-asyncio_default_fixture_loop_score = "function"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
-markers = ["integration: needs the Docker Compose `code` profile running"]
+markers = [
+  "integration: needs the Docker Compose `core` profile running",
+]
 
 [tool.ruff]
 line-length = 80
 target-version = "py312"
-extend-exclude = [
-  ".venv",
-  "**/__pychache__",
-  "**/.pytest_cache",
-  "ui/node_modules",
-  "ui/dist",
-]
+extend-exclude = [".venv", "**/__pycache__", "**/.pytest_cache", "ui/node_modules", "ui/dist"]
 
 [tool.ruff.lint]
 select = [
@@ -48,12 +54,12 @@ select = [
   "SIM", # flake8-simplify
 ]
 ignore = [
-  "E501", # long lines are left to the formatter
-  "B008", # FastAPI's Depends() default uses function calls intentionally
+  "E501",   # long lines are left to the formatter
+  "B008",   # FastAPI's Depends() default uses function calls intentionally
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["safestream_common"]
+known-first-party = ["safestream_common", "ingestion_producer"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -64,5 +70,5 @@ line-ending = "lf"
 python_version = "3.12"
 strict = true
 ignore_missing_imports = true
-packages = ["safestream_common"]
-mypy_path = "shared/python"
+packages = ["safestream_common", "ingestion_producer"]
+mypy_path = ["shared/python", "services/ingestion-producer"]

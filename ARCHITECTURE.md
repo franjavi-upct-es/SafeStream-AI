@@ -34,7 +34,7 @@ flowchart LR
   I --> K[FastAPI WebSocket Gateway]
   K --> L[React Audit UI]
   G --> M[MLOps Analytics]
-  B -.-> |content.ground_truth| M
+  B -.-> |"content.ground_truth"| M
   H --> N[Semantic Search API]
   O[(MinIO / S3)] --> D
   D --> O
@@ -47,7 +47,7 @@ flowchart LR
 | Event backbone   | Kafka API compatible: Redpanda locally, Kafka/MSK/Confluent in production | Replayable streams, partitioning, high throughput, ecosystem maturity |
 | Vector DB        | Qdrant                                                                    | Strong filtering, payload indexes, production maturity                |
 | Metadata DB      | PostgreSQL                                                                | Transactional audit records and relational reporting                  |
-| Object storage   | MinIO locally, S3 in production                                           | Store raw/quarantined images, not blobs in Kafka/Postgres             |
+| Object storage   | MinIO locally (built from source, ADR-0012), S3 in production             | Store raw/quarantined images, not blobs in Kafka/Postgres             |
 | Cache/rate limit | Redis                                                                     | API rate limiting, WebSocket fan-out, short-lived result cache        |
 | API              | FastAPI + Uvicorn/Gunicorn                                                | ASGI, async I/O, OpenAPI                                              |
 | UI               | React + Vite + TailwindCSS                                                | Fast audit workflows and typed API integration                        |
@@ -56,9 +56,10 @@ flowchart LR
 
 ## 4. Service Responsibilities
 
-- **ingestion-producer:** simulates Jigsaw/image streams; uploads images to
-  MinIO; publishes `content.raw` and, when the source has labels,
-  `content.ground_truth`.
+- **ingestion-producer:** streams synthetic text and images by default, or a
+  mounted Jigsaw CSV and image directory; uploads images to MinIO before
+  publishing `content.raw` and, when the source has labels,
+  `content.ground_truth`. Exposes `/healthz`, `/readyz` and `/status`.
 - **api-gateway:** REST ingestion, search, audit, metrics, API-key auth, rate
   limiting.
 - **nlp-worker:** consumes text events, runs fine-tuned DistilBERT, emits
@@ -99,18 +100,18 @@ Content event shape (`content_event` 1.0):
 
 ```json
 {
-  "event_id": "uuid",
-  "content_id": "uuid",
-  "content_type": "text|image",
-  "source": "jigsaw|image-dataset|api",
-  "occurred_at": "RFC 3339 with offset",
-  "idempotency_key": "content_id:version",
-  "payload": {
-    "text": "required for text, forbidden for image",
-    "media_ref": "s3://bucket/key — required for image, forbidden for text",
-    "metadata": {}
-  },
-  "schema_version": "1.0"
+    "event_id": "uuid",
+    "content_id": "uuid",
+    "content_type": "text|image",
+    "source": "jigsaw|image-dataset|api",
+    "occurred_at": "RFC 3339 with offset",
+    "idempotency_key": "content_id:version",
+    "payload": {
+        "text": "required for text, forbidden for image",
+        "media_ref": "s3://bucket/key — required for image, forbidden for text",
+        "metadata": {}
+    },
+    "schema_version": "1.0"
 }
 ```
 
@@ -211,15 +212,47 @@ Security:
 
 ## 10. Local Docker Compose Baseline
 
-Profiles: `core`, `ml`, `observability`, `dev`.
+Profiles: `core`, `ml`, `observability`, `dev`. `.env.example` sets
+`COMPOSE_PROFILES=core`, so a plain `docker compose up` starts the core stack.
 
-Services: `redpanda`, `postgres`, `qdrant`, `redis`, `minio`, `api-gateway`,
-`ingestion-producer`, `nlp-worker`, `cv-worker`, `embedding-worker`,
-`decision-engine`, `audit-service`, `websocket-gateway`, `ui`, and optional
-`otel-collector`, `prometheus`, `grafana`, `loki`, `tempo`, `mlflow`.
+| Profile         | Services                                                                                                                   | Status   |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `core`          | `redpanda`, `redpanda-init`, `postgres`, `qdrant`, `redis`, `minio`, `minio-init`, `ingestion-producer` (+ later services) | Phase 1  |
+| `dev`           | everything in `core` plus `redpanda-console`                                                                               | Phase 1  |
+| `ml`            | `nlp-worker`, `cv-worker`, `embedding-worker`                                                                              | Phase 2+ |
+| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`                                                       | Phase 5  |
 
-All services must define health checks and resource limits. Kafka/Redpanda
-topics are created by an idempotent init container or script.
+Target services: `redpanda`, `postgres`, `qdrant`, `redis`, `minio`,
+`api-gateway`, `ingestion-producer`, `nlp-worker`, `cv-worker`,
+`embedding-worker`, `decision-engine`, `audit-service`, `websocket-gateway`,
+`ui`, and optional `otel-collector`, `prometheus`, `grafana`, `loki`, `tempo`,
+`mlflow`.
+
+All services must define health checks and resource limits. One-shot init jobs
+converge infrastructure state and are safe to re-run:
+
+- `redpanda-init` (`infra/scripts/init-topics.sh`): creates every topic in §5
+  with partitions, replication and retention from `.env`, raises partition
+  counts when configured higher, and disables broker-side topic auto-creation.
+- `minio-init` (`infra/scripts/init-buckets.sh`): creates the buckets in §7 and
+  a least-privilege identity for `ingestion-producer` (list and put on
+  `raw-media` only).
+
+Configuration rules:
+
+- Every deployment-specific value (credentials, host ports, bind address,
+  advertised hosts) comes from `.env`, with no fallbacks in the compose file. A
+  missing variable stops Compose with an explicit error.
+- Published ports bind to `HOST_BIND_ADDRESS` (loopback by default).
+- Qdrant requires an API key and Redis a password, even locally.
+- Redpanda exposes an internal listener (`redpanda:9092`) for containers and an
+  external one (`REDPANDA_EXTERNAL_ADVERTISED_HOST:REDPANDA_KAFKA_HOST_PORT`)
+  for tools and tests on the host.
+- MinIO is built from pinned upstream source releases because MinIO no longer
+  publishes container images (ADR-0012).
+- Datasets are bind-mounted read-only into `ingestion-producer` at `/datasets`
+  from `PRODUCER_DATASETS_HOST_DIR`; they are never baked into images or
+  committed.
 
 ## 11. Architecture Decisions
 
@@ -236,8 +269,8 @@ Full records live in [`docs/adr/`](docs/adr/README.md).
   ([ADR-0004](docs/adr/0004-dedicated-decision-engine.md))
 - **ADR-0005:** Use Redis for rate limiting and WebSocket fan-out.
   ([ADR-0005](docs/adr/0005-redis-rate-limit-and-fanout.md))
-- **ADR-0006:** Use MLflow and OpenTelemetry from the first next-version release.
-  ([ADR-0006](docs/adr/0006-mlflow-and-otel-from-first-release.md))
+- **ADR-0006:** Use MLflow and OpenTelemetry from the first next-version
+  release. ([ADR-0006](docs/adr/0006-mlflow-and-otel-from-first-release.md))
 - **ADR-0007:** Remove the v1 code base rather than migrate it in place.
   ([ADR-0007](docs/adr/0007-remove-v1-legacy-code.md))
 - **ADR-0008:** Grafana Tempo is the trace backend.
@@ -248,3 +281,5 @@ Full records live in [`docs/adr/`](docs/adr/README.md).
   runtime. ([ADR-0010](docs/adr/0010-synthetic-image-fixtures.md))
 - **ADR-0011 (proposed):** JSON Schema is the contract source of truth.
   ([ADR-0011](docs/adr/0011-json-schema-contracts.md))
+- **ADR-0012 (proposed):** Build MinIO from upstream source for local use.
+  ([ADR-0012](docs/adr/0012-build-minio-from-source.md))

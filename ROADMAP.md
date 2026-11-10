@@ -14,7 +14,7 @@
 - Start v2 from a clean tree: the v1 code base is removed, not migrated
   (ADR-0007).
 
-## Phase 1 — Weeks 1–2: Foundation and Contracts
+## Phase 1 — Weeks 1–2: Foundation and Contracts ✅
 
 **Goals:** reproducible local stack and stable event contracts.
 
@@ -23,14 +23,18 @@
 - [x] Define JSON Schemas for `content.raw`, model results, decisions, audit
       events, DLQ envelopes and ground truth, with valid/invalid examples.
 - [x] Build `safestream_common`: settings, JSON logging, tracing, contract
-      models, contract-enforcing producer, health router.
-- [x] CI: lint, strict typing, unit tests, schema/model parity check.
-- [ ] Create Docker Compose profiles (`core`, `ml`, `observability`, `dev`).
-- [ ] Provision Redpanda, PostgreSQL, Qdrant, Redis, MinIO.
-- [ ] Implement topic initialization, health checks, and `.env.example`.
-- [ ] Build `ingestion-producer` for Jigsaw text and image datasets
-      (synthetic images by default, ADR-0010).
-- [ ] CI: compose config check and integration smoke test.
+      models, contract-enforcing producer, retry, health router.
+- [x] Create Docker Compose profiles (`core`, `dev`; `ml` and `observability`
+      reserved for Phases 2 and 5).
+- [x] Provision Redpanda, PostgreSQL, Qdrant, Redis, MinIO (built from source,
+      ADR-0012).
+- [x] Implement topic and bucket initialization, health checks, resource limits
+      and `.env.example`.
+- [x] Build `ingestion-producer` for text (synthetic or Jigsaw CSV) and images
+      (synthetic or mounted directory, ADR-0010), with ground truth on its own
+      topic (ADR-0009).
+- [x] CI: lint, strict typing, unit tests, schema/model parity, compose config,
+      shellcheck, and an integration smoke test against the core stack.
 
 **Exit criteria:** `docker compose up` starts core services; producer injects
 valid events; schemas validate in CI.
@@ -102,14 +106,14 @@ versions are traceable; security checklist passes.
 - Produce runbooks: startup, DLQ replay, model rollback, incident response.
 - Freeze v2.0-next release candidate.
 
-**Exit criteria:** loADR-test report accepted; DLQ replay tested; rollback
+**Exit criteria:** load-test report accepted; DLQ replay tested; rollback
 tested; release notes and runbooks published.
 
 ## Backlog Priorities
 
 **P0:** event schemas, decision engine, DLQ, MinIO media storage,
 environment-driven URLs, auth/rate limiting, observability baseline.  
-**P1:** MLflow, drift detection, RBAC, retention/PII policy, loADR-test
+**P1:** MLflow, drift detection, RBAC, retention/PII policy, load-test
 automation.  
 **P2:** Kubernetes manifests, multi-region deployment, advanced video
 moderation, active-learning loop.

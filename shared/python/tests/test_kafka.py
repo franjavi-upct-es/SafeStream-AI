@@ -31,6 +31,7 @@ class FakeBackend:
     sent: list[dict[str, Any]] = field(default_factory=list)
     started: bool = False
     stopped: bool = False
+    topics: dict[str, set[int]] = field(default_factory=dict)
 
     async def start(self) -> None:
         self.started = True
@@ -40,6 +41,9 @@ class FakeBackend:
 
     async def send_and_wait(self, topic: str, **kwargs: Any) -> None:
         self.sent.append({"topic": topic, **kwargs})
+
+    async def partitions_for(self, topic: str) -> set[int]:
+        return self.topics.get(topic, set())
 
 
 @pytest.fixture
@@ -175,3 +179,14 @@ def test_create_kafka_producer_passes_sasl_credentials(
     )
     assert captured["sasl_plain_password"] == "s3cret"
     assert captured["sasl_mechanism"] == "SCRAM-SHA-512"
+
+
+async def test_topic_ready_requires_start_and_existing_topic(
+    producer: ContractProducer, backend: FakeBackend
+) -> None:
+    backend.topics["content.raw"] = {0, 1, 2}
+
+    assert await producer.topic_ready("content.raw") is False  # not started
+    await producer.start()
+    assert await producer.topic_ready("content.raw") is True
+    assert await producer.topic_ready("content.missing") is False
