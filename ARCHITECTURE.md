@@ -34,7 +34,7 @@ flowchart LR
   I --> K[FastAPI WebSocket Gateway]
   K --> L[React Audit UI]
   G --> M[MLOps Analytics]
-  B -.-> |"content.ground_truth"| M
+  B -.-> |content.ground_truth| M
   H --> N[Semantic Search API]
   O[(MinIO / S3)] --> D
   D --> O
@@ -62,10 +62,12 @@ flowchart LR
   `content.ground_truth`. Exposes `/healthz`, `/readyz` and `/status`.
 - **api-gateway:** REST ingestion, search, audit, metrics, API-key auth, rate
   limiting.
-- **nlp-worker:** consumes text events, runs fine-tuned DistilBERT, emits
-  `content.nlp.results`.
-- **cv-worker:** consumes image references, fetches from MinIO, runs ViT/CNN,
-  emits `content.cv.results`.
+- **nlp-worker:** consumes text events from `content.raw`, scores them with the
+  text model in `models.yaml`, stores the result in `model_results` and emits
+  `content.nlp.results`. Skips image events.
+- **cv-worker:** consumes image events, reads `media_ref` from the raw-media
+  bucket (read-only identity, size and pixel limits), scores it with the image
+  model in `models.yaml`, stores and emits `content.cv.results`. Skips text.
 - **embedding-worker:** creates SentenceTransformer embeddings and upserts
   Qdrant records.
 - **decision-engine:** joins NLP/CV/embedding results by `content_id`, applies
@@ -77,8 +79,17 @@ flowchart LR
 
 Every Python service builds on the shared library `safestream_common`
 (`shared/python/`): environment settings, JSON logging, OpenTelemetry setup,
-contract models, the contract-enforcing Kafka producer, and the
-`/healthz`/`/readyz` router.
+contract models, the contract-enforcing Kafka producer, the `ContractConsumer`
+(retries, DLQ, manual commits), the idempotent `InferenceHandler`, and the
+`/healthz`/`/readyz`/`/status` worker shell. Services that touch PostgreSQL use
+`safestream_db` (`shared/db/`); inference code lives in `safestream_ml` (`ml/`).
+
+Models are configuration, not code (ADR-0013): `shared/config/models.yaml` names
+each worker's model (Hugging Face Hub repo pinned to a commit, or a local
+fine-tuned directory), its task (multi- or single-label) and label mapping.
+Defaults: `unitary/toxic-bert` (the six Jigsaw labels) and
+`Falconsai/nsfw_image_detection` (`nsfw`); fine-tuning scripts produce the
+DistilBERT and ViT baselines.
 
 ## 5. Event Contracts
 
@@ -142,10 +153,17 @@ Reliability rules:
 - Partition by `content_id`.
 - Producers validate against the schema before sending; invalid events never
   reach Kafka.
-- Consumer idempotency by `idempotency_key` (results: by
-  `(idempotency_key, worker)`).
-- Retry with exponential backoff.
-- Failed events go to `content.dlq` with failure reason and the original bytes.
+- Consumers commit offsets manually after the batch is handled or dead-lettered:
+  at-least-once delivery (ADR-0014).
+- Consumer idempotency by `idempotency_key`; inference results by
+  `(idempotency_key, worker)`, enforced by a unique constraint in
+  `model_results`. A redelivered event re-publishes the stored result without
+  running the model again.
+- Retry with exponential backoff and full jitter.
+- Failed events go to `content.dlq` with failure reason and the original bytes:
+  immediately when undecodable or permanently invalid (e.g. missing media),
+  after the retries otherwise. If the DLQ itself is unavailable the consumer
+  stops without committing, so nothing is lost.
 - Decision engine waits for required results with a configurable timeout;
   incomplete events are marked `review_required`.
 - Breaking schema changes bump `schema_version`; consumers accept the previous
@@ -165,7 +183,21 @@ Configurable policy bands:
 ## 7. Storage Model
 
 **PostgreSQL tables:** `content_events`, `model_results`, `decisions`,
-`audit_reviews`, `api_clients`, `model_versions`, `policy_versions`.
+`audit_reviews`, `api_clients`, `model_versions`, `policy_versions`. Each table
+is created by a versioned Alembic migration when its first writer lands; today
+`model_results` exists (Phase 2):
+
+| Column                                             | Notes                                                         |
+| -------------------------------------------------- | ------------------------------------------------------------- |
+| `event_id`                                         | PK, the result event's id                                     |
+| `content_id`, `source_event_id`, `idempotency_key` | link to the content event; `(idempotency_key, worker)` unique |
+| `worker`, `model_name`, `model_version`            | which model produced it                                       |
+| `scores` / `neighbours`                            | JSONB; exactly one is set, by worker type (check constraint)  |
+| `latency_ms`, `source_occurred_at`, `produced_at`  | inference and end-to-end latency                              |
+
+Access: the `db-migrate` job owns the schema; services connect as a
+least-privilege application role with `SELECT`/`INSERT` only, so stored results
+are immutable.
 
 **Qdrant collection:** `moderated_content_embeddings` with payload:
 `content_id`, `category`, `decision`, `created_at`, `source`, `policy_version`.
@@ -213,14 +245,15 @@ Security:
 ## 10. Local Docker Compose Baseline
 
 Profiles: `core`, `ml`, `observability`, `dev`. `.env.example` sets
-`COMPOSE_PROFILES=core`, so a plain `docker compose up` starts the core stack.
+`COMPOSE_PROFILES=core,ml`, so a plain `docker compose up` starts the core stack
+and the inference workers.
 
-| Profile         | Services                                                                                                                   | Status   |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------- | -------- |
-| `core`          | `redpanda`, `redpanda-init`, `postgres`, `qdrant`, `redis`, `minio`, `minio-init`, `ingestion-producer` (+ later services) | Phase 1  |
-| `dev`           | everything in `core` plus `redpanda-console`                                                                               | Phase 1  |
-| `ml`            | `nlp-worker`, `cv-worker`, `embedding-worker`                                                                              | Phase 2+ |
-| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`                                                       | Phase 5  |
+| Profile         | Services                                                                                                              | Status    |
+| --------------- | --------------------------------------------------------------------------------------------------------------------- | --------- |
+| `core`          | `redpanda`, `redpanda-init`, `postgres`, `db-migrate`, `qdrant`, `redis`, `minio`, `minio-init`, `ingestion-producer` | Phase 1–2 |
+| `dev`           | everything in `core` plus `redpanda-console`                                                                          | Phase 1   |
+| `ml`            | `nlp-worker`, `cv-worker` (`embedding-worker` in Phase 3); needs `core`                                               | Phase 2   |
+| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`                                                  | Phase 5   |
 
 Target services: `redpanda`, `postgres`, `qdrant`, `redis`, `minio`,
 `api-gateway`, `ingestion-producer`, `nlp-worker`, `cv-worker`,
@@ -235,8 +268,10 @@ converge infrastructure state and are safe to re-run:
   with partitions, replication and retention from `.env`, raises partition
   counts when configured higher, and disables broker-side topic auto-creation.
 - `minio-init` (`infra/scripts/init-buckets.sh`): creates the buckets in §7 and
-  a least-privilege identity for `ingestion-producer` (list and put on
-  `raw-media` only).
+  least-privilege identities: `ingestion-producer` (list and put on `raw-media`)
+  and `cv-worker` (list and get on `raw-media`).
+- `db-migrate` (`safestream-db migrate`): applies Alembic migrations under an
+  advisory lock and maintains the application role and its grants.
 
 Configuration rules:
 
@@ -283,3 +318,8 @@ Full records live in [`docs/adr/`](docs/adr/README.md).
   ([ADR-0011](docs/adr/0011-json-schema-contracts.md))
 - **ADR-0012 (proposed):** Build MinIO from upstream source for local use.
   ([ADR-0012](docs/adr/0012-build-minio-from-source.md))
+- **ADR-0013 (proposed):** Config-driven Hugging Face models with pinned
+  pretrained defaults. ([ADR-0013](docs/adr/0013-model-baseline-and-serving.md))
+- **ADR-0014 (proposed):** At-least-once consumers, Postgres-backed idempotency,
+  immutable results.
+  ([ADR-0014](docs/adr/0014-consumer-semantics-and-result-persistence.md))

@@ -39,19 +39,32 @@
 **Exit criteria:** `docker compose up` starts core services; producer injects
 valid events; schemas validate in CI.
 
-## Phase 2 — Weeks 3–4: Ingestion and Inference Workers
+## Phase 2 — Weeks 3–4: Ingestion and Inference Workers ✅
 
 **Goals:** text and image inference working end-to-end.
 
-- Implement `nlp-worker` with fine-tuned DistilBERT baseline.
-- Implement `cv-worker` with ViT/CNN baseline and MinIO media fetch.
-- Add consumer idempotency, retries, and DLQ handling (shared consumer base in
-  `safestream_common.kafka`).
-- Persist raw model results in PostgreSQL (first v2 migrations).
-- Add unit tests for preprocessing and inference wrappers.
+- [x] Implement `nlp-worker`: model-agnostic text classifier from `models.yaml`
+      (ADR-0013). Default `unitary/toxic-bert` (Jigsaw labels); the DistilBERT
+      baseline is trained with `safestream_ml.training.nlp_finetune` once the
+      Jigsaw data is available.
+- [x] Implement `cv-worker` with a ViT baseline
+      (`Falconsai/nsfw_image_detection`) and guarded MinIO media fetch
+      (read-only identity, size/pixel limits).
+- [x] Add consumer idempotency, retries, and DLQ handling (shared
+      `ContractConsumer` and `InferenceHandler`, ADR-0014).
+- [x] Persist raw model results in PostgreSQL (first v2 migration, `db-migrate`
+      job, least-privilege application role).
+- [x] Add unit tests for preprocessing and inference wrappers, plus fine-tuning
+      scripts tested on tiny models.
+- [x] Measure latency: `make latency` (p50/p95/p99, inference and end-to-end)
+      and a CI job summary.
 
 **Exit criteria:** text and image events produce model results; DLQ works; p95
 latency is measured locally.
+
+**Carried forward:** fine-tune and evaluate the DistilBERT baseline on the
+Jigsaw training split; add an image model covering violence and other non-sexual
+categories (Phase 5 model quality).
 
 ## Phase 3 — Weeks 5–6: Decision Engine and Semantic Search
 

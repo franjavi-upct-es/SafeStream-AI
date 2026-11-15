@@ -1,0 +1,26 @@
+# shared/config/models.yaml
+# Models served by the inference workers (ADR-0013). Read from
+# MODELS_CONFIG_PATH; mounted read-only at /config in Compose.
+#
+# Hub models are pinned to a commit SHA so a deployment is reproducible and
+# the `model.version` recorded with every result identifies exact weights.
+# To serve a fine-tuned model instead (ml/safestream_ml/training), point `uri`
+# at its directory, e.g. `file:///models/nlp-distilbert`, and set `version`.
+
+nlp:
+    # Pretrained BERT-base fine-tuned on Jigsaw Toxic Comments; outputs the same
+    # six labels as content.ground_truth. Stand-in until the DistilBERT baseline
+    # is fine-tuned with `safestream_ml.training.nlp_finetune`.
+    name: toxic-bert
+    uri: hf://unitary/toxic-bert
+    revision: 4d6c22e74ba2fdd26bc4f7238f50766b045a0d94
+    task: multi_label
+    max_length: 256
+
+cv:
+    # ViT image classifier, labels normal / nsfw.
+    name: nsfw-vit
+    uri: hf://Falconsai/nsfw_image_detection
+    revision: 96cb0d0342c7afb80cab76ecc58b265fa44da256
+    task: single_label
+    ignore_labels: [normal]

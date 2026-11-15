@@ -79,6 +79,32 @@ class KafkaSettings(BaseSettings):
         return self
 
 
+class ConsumerSettings(BaseSettings):
+    """Kafka consumer-group settings (environment prefix `KAFKA_CONSUMER_`).
+
+    Offsets are always committed manually, after a message has been handled
+    or dead-lettered, so delivery is at-least-once (rule 6).
+    """
+
+    model_config = SettingsConfigDict(
+        **_BASE_CONFIG, env_prefix="KAFKA_CONSUMER_"
+    )
+
+    group_id: str = Field(min_length=1, max_length=128)
+    auto_offset_reset: Literal["earliest", "latest"] = "earliest"
+    max_poll_records: int = Field(default=50, ge=1, le=10_000)
+    poll_timeout_ms: int = Field(default=1_000, ge=10)
+    # Inference on CPU can be slow; stay in the group while a batch runs.
+    max_poll_interval_ms: int = Field(default=300_000, ge=1_000)
+    session_timeout_ms: int = Field(default=30_000, ge=1_000)
+    heartbeat_interval_ms: int = Field(default=3_000, ge=100)
+    # Readiness fails when the poll loop has not completed a poll for this long.
+    stall_after_s: float = Field(default=60.0, gt=0)
+    retry_attempts: int = Field(default=3, ge=1)
+    retry_base_delay_s: float = Field(default=0.5, ge=0)
+    retry_max_delay_s: float = Field(default=10.0, gt=0)
+
+
 class ObjectStorageSettings(BaseSettings):
     """S3-compatible object storage: MinIO locally, S3 in production.
 

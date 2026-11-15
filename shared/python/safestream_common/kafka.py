@@ -1,7 +1,7 @@
 # shared/python/safestream_common/kafka.py
 """Contract-enforcing Kafka producer (ADR-0001, ADR-0011).
 
-`ContractProducer.publish()` is the only may services put events on Kafka:
+`ContractProducer.publish()` is the only way services put events on Kafka:
 
 * the document is validated against its JSON Schema first, so invalid events
   never reach the broker;
@@ -11,8 +11,7 @@
   context of a PRODUCER span.
 
 The Kafka client sits behind a small protocol so the logic is unit-tested
-without a broker. The consumer side (retries, idempotency, DLQ) arrives in
-Phase 2.
+without a broker. The consumer side lives in `safestream_common.consumer`.
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ HEADER_IDEMPOTENCY_KEY = "idempotency_key"
 
 
 class ProducerBackend(Protocol):
-    """The subset of `AIOKafkaProducer` this modules relies on."""
+    """The subset of `AIOKafkaProducer` this module relies on."""
 
     async def start(self) -> None: ...
 
@@ -103,7 +102,7 @@ class ContractProducer:
         await self.stop()
 
     async def topic_ready(self, topic: str) -> bool:
-        """Readiness probe: started, broker reachable, and `topic`exists.
+        """Readiness probe: started, broker reachable and `topic` exists.
 
         Fetches metadata, so it fails when the broker is down or the topic
         was never created (auto-creation is disabled by design).
@@ -142,16 +141,20 @@ class ContractProducer:
             )
 
 
+def sasl_options(settings: KafkaSettings) -> dict[str, Any]:
+    """aiokafka keyword arguments for SASL, empty for other protocols."""
+    if not settings.security_protocol.startswith("SASL_"):
+        return {}
+    assert settings.sasl_password is not None  # enforced by KafkaSettings
+    return {
+        "sasl_mechanism": settings.sasl_mechanism,
+        "sasl_plain_username": settings.sasl_username,
+        "sasl_plain_password": settings.sasl_password.get_secret_value(),
+    }
+
+
 def create_kafka_producer(settings: KafkaSettings) -> AIOKafkaProducer:
     """An idempotent, acks=all producer configured from the environment."""
-    sasl: dict[str, Any] = {}
-    if settings.security_protocol.startswith("SASL_"):
-        assert settings.sasl_password is not None  # enforced by KafkaSettings
-        sasl = {
-            "sasl_mechanism": settings.sasl_mechanism,
-            "sasl_plain_username": settings.sasl_username,
-            "sasl_plain_password": settings.sasl_password.get_secret_value(),
-        }
     return AIOKafkaProducer(
         bootstrap_servers=settings.bootstrap_servers,
         client_id=settings.client_id,
@@ -160,5 +163,5 @@ def create_kafka_producer(settings: KafkaSettings) -> AIOKafkaProducer:
         acks="all",
         enable_idempotence=True,
         linger_ms=5,
-        **sasl,
+        **sasl_options(settings),
     )

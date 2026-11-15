@@ -1,7 +1,7 @@
 # shared/python/safestream_common/retry.py
 """Exponential backoff with full jitter for async operations (rule 6).
 
-Used by producers when the broker or object storage is briefly unavailable
+Used by producers when the broker or object storage is briefly unavailable,
 and by the Phase 2 consumer base before a message is sent to the DLQ.
 """
 
@@ -50,19 +50,22 @@ async def retry_async[T](
     *,
     policy: RetryPolicy,
     retry_on: tuple[type[BaseException], ...] = (Exception,),
+    give_up_on: tuple[type[BaseException], ...] = (),
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     rng: random.Random | None = None,
 ) -> T:
     """Await `func()` until it succeeds or `policy.attempts` is exhausted.
 
-    Exceptions outside `retry_on` propagate immediately. Cancellation is never
-    retried.
+    Exceptions outside `retry_on`, and those matching `give_up_on` (checked
+    first), propagate immediately. Cancellation is never retried.
     """
     generator = rng or random.Random()
     for attempt in range(1, policy.attempts + 1):
         try:
             return await func()
         except asyncio.CancelledError:
+            raise
+        except give_up_on:
             raise
         except retry_on as exc:
             if attempt == policy.attempts:

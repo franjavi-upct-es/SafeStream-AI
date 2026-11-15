@@ -256,7 +256,10 @@ def test_ground_truth_matches_content_events(stack: Stack) -> None:
         )
         raw = parse(ContentEvent, raw_by_id[truth.content_id].value)
         assert raw.source == "jigsaw"
-        assert "toxic" not in raw.to_json_bytes().decode()
+        document = raw.to_document()
+        assert "labels" not in document
+        assert "taxonomy" not in document
+        assert "toxic" not in (raw.payload.metadata or {})
 
 
 # -- data stores reject anonymous access ---------------------------------------

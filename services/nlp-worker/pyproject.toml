@@ -1,0 +1,30 @@
+# services/nlp-worker/pyproject.toml
+# nlp-worker: scores text events from content.raw and publishes
+# content.nlp.results (never verdicts, rule 4).
+
+[project]
+name = "safestream-nlp-worker"
+version = "0.1.0"
+description = "SafeStream AI text inference worker"
+requires-python = ">=3.12"
+dependencies = [
+  "safestream-common", # consumer, handler, health, logging, tracing
+  "safestream-db",     # model_results persistence
+  "safestream-ml",     # text predictor and models.yaml
+  "uvicorn>=0.32,<1",  # ASGI server for the probes
+]
+
+[project.scripts]
+nlp-worker = "nlp_worker.__main__:main"
+
+[tool.uv.sources]
+safestream-common = { workspace = true }
+safestream-db = { workspace = true }
+safestream-ml = { workspace = true }
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["nlp_worker"]

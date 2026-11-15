@@ -1,0 +1,136 @@
+# ml/tests/test_predictors.py
+"""Text and image predictors on tiny models: shapes, ranges, preprocessing."""
+
+import io
+
+import pytest
+from PIL import Image
+
+from safestream_ml.config import ModelsConfig
+from safestream_ml.inference.cv_predictor import (
+    ImageClassifier,
+    InvalidImage,
+    decode_image,
+)
+from safestream_ml.inference.nlp_predictor import TextClassifier
+from safestream_ml.testing import JIGSAW_LABELS
+
+
+@pytest.fixture(scope="module")
+def text_model(tiny_config: ModelsConfig) -> TextClassifier:
+    return TextClassifier.load(tiny_config.require("nlp"))
+
+
+@pytest.fixture(scope="module")
+def image_model(tiny_config: ModelsConfig) -> ImageClassifier:
+    return ImageClassifier.load(tiny_config.require("cv"))
+
+
+def png(size: tuple[int, int], mode: str = "RGB") -> bytes:
+    buffer = io.BytesIO()
+    Image.new(mode, size).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+# -- text -------------------------------------------------------------------
+
+
+def test_text_scores_cover_every_label_as_probabilities(
+    text_model: TextClassifier,
+) -> None:
+    [scores] = text_model.predict(["hello world"])
+    assert list(scores) == list(JIGSAW_LABELS)
+    assert all(0.0 <= v <= 1.0 for v in scores.values())
+
+
+def test_multi_label_uses_independent_sigmoids(
+    text_model: TextClassifier,
+) -> None:
+    [scores] = text_model.predict(["you are an idiot"])
+    assert sum(scores.values()) != pytest.approx(1.0, abs=1e-3)
+
+
+def test_text_batches_are_order_preserving_and_deterministic(
+    text_model: TextClassifier,
+) -> None:
+    texts = ["hello world", "great photo of the harbour", "you are an idiot"]
+    batch = text_model.predict(texts)
+    singles = [text_model.predict([t])[0] for t in texts]
+    for a, b in zip(batch, singles, strict=True):
+        assert a == pytest.approx(b, abs=1e-4)
+    assert text_model.predict(texts) == batch
+
+
+def test_long_texts_are_truncated_not_rejected(
+    text_model: TextClassifier,
+) -> None:
+    [scores] = text_model.predict(["hello " * 5_000])
+    assert len(scores) == len(JIGSAW_LABELS)
+
+
+def test_empty_batch(text_model: TextClassifier) -> None:
+    assert text_model.predict([]) == []
+
+
+# -- images ------------------------------------------------------------------
+
+
+def test_single_label_ignores_benign_classes(
+    image_model: ImageClassifier,
+) -> None:
+    assert image_model.categories == ["nsfw"]
+    [scores] = image_model.predict([decode_image(png((64, 48)))])
+    assert list(scores) == ["nsfw"]
+    assert 0.0 <= scores["nsfw"] <= 1.0
+
+
+def test_images_of_any_size_and_mode_are_accepted(
+    image_model: ImageClassifier,
+) -> None:
+    images = [
+        decode_image(png((5, 400), "L")),
+        decode_image(png((300, 300), "RGBA")),
+    ]
+    assert len(image_model.predict(images)) == 2
+    assert all(img.mode == "RGB" for img in images)
+
+
+def test_decode_rejects_garbage() -> None:
+    with pytest.raises(InvalidImage, match="undecodable"):
+        decode_image(b"definitely not an image")
+
+
+def test_decode_rejects_truncated_files() -> None:
+    with pytest.raises(InvalidImage):
+        decode_image(png((64, 64))[:60])
+
+
+def test_decode_rejects_decompression_bombs() -> None:
+    with pytest.raises(InvalidImage, match="exceeds"):
+        decode_image(png((200, 200)), max_pixels=10_000)
+
+
+def test_empty_image_batch(image_model: ImageClassifier) -> None:
+    assert image_model.predict([]) == []
+
+
+def test_warm_up_runs_without_input(
+    text_model: TextClassifier, image_model: ImageClassifier
+) -> None:
+    text_model.warm_up()
+    image_model.warm_up()
+
+
+def test_library_logs_only_reach_the_root_logger(
+    text_model: TextClassifier,
+) -> None:
+    import logging
+
+    for name in ("huggingface_hub", "transformers"):
+        library = logging.getLogger(name)
+        # pytest adds its own capture handlers; the libraries' raw stderr
+        # StreamHandlers must be gone.
+        assert not [
+            h for h in library.handlers if type(h) is logging.StreamHandler
+        ], name
+        assert library.propagate is True

@@ -1,0 +1,344 @@
+# shared/python/tests/test_consumer.py
+"""ContractConsumer: decoding, retries, DLQ, commits, tracing, readiness."""
+
+import asyncio
+import base64
+import json
+from typing import Any
+
+import pytest
+from aiokafka.errors import KafkaConnectionError
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+from opentelemetry.trace import SpanKind
+
+from safestream_common.config import ConsumerSettings, KafkaSettings
+from safestream_common.consumer import (
+    ContractConsumer,
+    PermanentError,
+    Record,
+    create_kafka_consumer,
+)
+from safestream_common.kafka import ContractProducer
+from safestream_common.retry import RetryError, RetryPolicy
+from safestream_common.schemas import ContentEvent, DlqEnvelope, parse
+from safestream_common.testing import (
+    FakeConsumerBackend,
+    FakeProducerBackend,
+    record,
+    record_of,
+)
+from safestream_common.tracing import inject_kafka_headers
+
+NO_WAIT = RetryPolicy(attempts=3, base_delay_s=0, max_delay_s=0)
+
+
+async def no_sleep(_s: float) -> None:
+    return None
+
+
+class Handler:
+    def __init__(self, failures: int = 0, exc: Exception | None = None) -> None:
+        self.failures = failures
+        self.exc = exc or ConnectionError("db down")
+        self.calls: list[ContentEvent] = []
+
+    async def __call__(self, event: ContentEvent, record: Record) -> None:
+        self.calls.append(event)
+        if len(self.calls) <= self.failures:
+            raise self.exc
+
+
+def make(
+    handler: Any,
+    *,
+    batches: list[list[Record]] | None = None,
+    dlq_backend: FakeProducerBackend | None = None,
+    tracer_provider: TracerProvider | None = None,
+    clock: Any = None,
+) -> tuple[
+    ContractConsumer[ContentEvent], FakeConsumerBackend, FakeProducerBackend
+]:
+    backend = FakeConsumerBackend(batches=batches or [])
+    dlq = dlq_backend or FakeProducerBackend()
+    producer = ContractProducer(dlq)
+    kwargs: dict[str, Any] = {}
+    if clock is not None:
+        kwargs["clock"] = clock
+    consumer = ContractConsumer(
+        backend,
+        model=ContentEvent,
+        handler=handler,
+        dlq_producer=producer,
+        dlq_topic="content.dlq",
+        service="unit-worker",
+        group_id="unit-group",
+        retry_policy=NO_WAIT,
+        tracer=tracer_provider.get_tracer("t") if tracer_provider else None,
+        sleep=no_sleep,
+        dlq_policy=RetryPolicy(attempts=2, base_delay_s=0, max_delay_s=0),
+        **kwargs,
+    )
+    return consumer, backend, dlq
+
+
+async def run_until_drained(
+    consumer: ContractConsumer[ContentEvent], backend: FakeConsumerBackend
+) -> None:
+    stop = asyncio.Event()
+    task = asyncio.create_task(consumer.run(stop))
+    for _ in range(500):
+        if not backend.batches:
+            break
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.01)
+    stop.set()
+    await asyncio.wait_for(task, timeout=2)
+
+
+def envelope(dlq: FakeProducerBackend) -> DlqEnvelope:
+    [message] = dlq.on("content.dlq")
+    return parse(DlqEnvelope, message["value"])
+
+
+EVENT = ContentEvent.new_text("hello", source="api")
+
+
+async def test_valid_record_reaches_the_handler_and_is_committed() -> None:
+    handler = Handler()
+    consumer, backend, dlq = make(handler, batches=[[record_of(EVENT)]])
+
+    await run_until_drained(consumer, backend)
+
+    assert handler.calls == [EVENT]
+    assert backend.commits == 1
+    assert dlq.sent == []
+    assert consumer.stats.handled == 1
+
+
+async def test_transient_failures_are_retried() -> None:
+    handler = Handler(failures=2)
+    consumer, backend, dlq = make(handler, batches=[[record_of(EVENT)]])
+
+    await run_until_drained(consumer, backend)
+
+    assert len(handler.calls) == 3
+    assert consumer.stats.handled == 1
+    assert dlq.sent == []
+
+
+async def test_exhausted_retries_dead_letter_with_cause_and_attempts() -> None:
+    handler = Handler(failures=10)
+    consumer, backend, dlq = make(handler, batches=[[record_of(EVENT)]])
+
+    await run_until_drained(consumer, backend)
+
+    env = envelope(dlq)
+    assert env.error.type == "retries_exhausted"
+    assert "ConnectionError: db down" in env.error.message
+    assert env.attempts == 3
+    assert env.content_id == EVENT.content_id
+    assert env.service == "unit-worker"
+    assert env.consumer_group == "unit-group"
+    assert backend.commits == 1  # dead-lettered counts as handled for offsets
+    assert consumer.stats.dead_lettered == {"retries_exhausted": 1}
+
+
+async def test_permanent_errors_skip_retries() -> None:
+    handler = Handler(
+        failures=1, exc=PermanentError("media_too_large", "12 MB")
+    )
+    consumer, backend, dlq = make(handler, batches=[[record_of(EVENT)]])
+
+    await run_until_drained(consumer, backend)
+
+    assert len(handler.calls) == 1
+    env = envelope(dlq)
+    assert env.error.type == "media_too_large"
+    assert env.attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "headers", "error_type"),
+    [
+        (b"\xff not json", [], "deserialization"),
+        (None, [], "deserialization"),
+        (b'{"content_id": "x"}', [], "schema_validation"),
+        (
+            ContentEvent.new_text("x", source="api").to_json_bytes(),
+            [("schema", b"decision")],
+            "unexpected_schema",
+        ),
+    ],
+)
+async def test_undecodable_records_are_dead_lettered_without_calling_handler(
+    value: bytes | None, headers: list[tuple[str, bytes]], error_type: str
+) -> None:
+    handler = Handler()
+    consumer, backend, dlq = make(
+        handler, batches=[[record(value, headers=headers)]]
+    )
+
+    await run_until_drained(consumer, backend)
+
+    assert handler.calls == []
+    env = envelope(dlq)
+    assert env.error.type == error_type
+    assert base64.b64decode(env.original.value_b64) == (value or b"")
+    assert backend.commits == 1
+
+
+async def test_schema_violation_keeps_content_id_when_readable() -> None:
+    doc = json.loads(EVENT.to_json_bytes())
+    doc["payload"]["text"] = ""
+    consumer, backend, dlq = make(
+        Handler(), batches=[[record(json.dumps(doc).encode())]]
+    )
+
+    await run_until_drained(consumer, backend)
+
+    assert envelope(dlq).content_id == EVENT.content_id
+
+
+async def test_original_headers_are_kept_in_the_envelope() -> None:
+    rec = record_of(EVENT)
+    consumer, backend, dlq = make(Handler(failures=10), batches=[[rec]])
+
+    await run_until_drained(consumer, backend)
+
+    headers = envelope(dlq).original.headers
+    assert headers["schema"] == "content_event"
+    assert headers["idempotency_key"] == EVENT.idempotency_key
+
+
+async def test_dlq_outage_stops_the_loop_without_committing() -> None:
+    dlq_backend = FakeProducerBackend(fail_next=100)
+    consumer, backend, _ = make(
+        Handler(failures=10),
+        batches=[[record_of(EVENT)]],
+        dlq_backend=dlq_backend,
+    )
+
+    with pytest.raises(RetryError):
+        await asyncio.wait_for(consumer.run(asyncio.Event()), timeout=2)
+    assert backend.commits == 0
+
+
+async def test_one_poison_record_does_not_block_the_batch() -> None:
+    second = ContentEvent.new_text("second", source="api")
+    handler = Handler()
+    consumer, backend, dlq = make(
+        handler, batches=[[record(b"garbage"), record_of(second)]]
+    )
+
+    await run_until_drained(consumer, backend)
+
+    assert handler.calls == [second]
+    assert len(dlq.sent) == 1
+    assert backend.commits == 1
+
+
+async def test_commit_failures_are_tolerated() -> None:
+    consumer, backend, _ = make(Handler(), batches=[[record_of(EVENT)]])
+    backend.fail_commit = True
+
+    await run_until_drained(consumer, backend)
+
+    assert consumer.stats.handled == 1
+    assert consumer.stats.commits == 0
+
+
+async def test_consumer_span_continues_the_producer_trace(
+    tracer_provider: TracerProvider, span_exporter: InMemorySpanExporter
+) -> None:
+    tracer = tracer_provider.get_tracer("producer")
+    with tracer.start_as_current_span("produce") as produce:
+        headers = inject_kafka_headers([("schema", b"content_event")])
+    rec = record(EVENT.to_json_bytes(), headers=headers)
+    consumer, backend, _ = make(
+        Handler(), batches=[[rec]], tracer_provider=tracer_provider
+    )
+
+    await run_until_drained(consumer, backend)
+
+    process = next(
+        s
+        for s in span_exporter.get_finished_spans()
+        if s.name == "content.raw process"
+    )
+    assert process.kind is SpanKind.CONSUMER
+    assert process.context.trace_id == produce.get_span_context().trace_id
+    assert process.parent is not None
+    assert process.parent.span_id == produce.get_span_context().span_id
+
+
+async def test_readiness_tracks_the_poll_loop() -> None:
+    now = [100.0]
+    consumer, backend, _ = make(Handler(), clock=lambda: now[0])
+    assert consumer.ready() is False
+
+    await consumer.start()
+    assert consumer.ready() is False  # never polled
+    stop = asyncio.Event()
+    task = asyncio.create_task(consumer.run(stop))
+    await asyncio.sleep(0.01)
+    assert consumer.ready() is True
+
+    stop.set()
+    await task
+    now[0] += 61
+    assert consumer.ready() is False  # stalled
+    await consumer.stop()
+    assert backend.started is False
+
+
+def test_permanent_error_types_must_be_snake_case() -> None:
+    with pytest.raises(ValueError):
+        PermanentError("Media Too Large", "x")
+
+
+async def test_transient_dlq_failure_is_retried() -> None:
+    dlq_backend = FakeProducerBackend(fail_next=1)
+    consumer, backend, dlq = make(
+        Handler(failures=10),
+        batches=[[record_of(EVENT)]],
+        dlq_backend=dlq_backend,
+    )
+
+    await run_until_drained(consumer, backend)
+
+    assert len(dlq.on("content.dlq")) == 1
+
+
+def test_create_kafka_consumer_disables_auto_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake(*topics: str, **kwargs: Any) -> None:
+        captured.update(kwargs, topics=topics)
+
+    monkeypatch.setattr("safestream_common.consumer.AIOKafkaConsumer", fake)
+    create_kafka_consumer(
+        KafkaSettings(bootstrap_servers="redpanda:9092", client_id="w"),
+        ConsumerSettings(group_id="nlp-worker"),
+        ["content.raw"],
+    )
+    assert captured["topics"] == ("content.raw",)
+    assert captured["enable_auto_commit"] is False
+    assert captured["group_id"] == "nlp-worker"
+    assert captured["auto_offset_reset"] == "earliest"
+
+
+async def test_kafka_errors_from_handlers_are_retried() -> None:
+    handler = Handler(failures=2, exc=KafkaConnectionError())
+    consumer, backend, dlq = make(handler, batches=[[record_of(EVENT)]])
+
+    await run_until_drained(consumer, backend)
+
+    assert handler.calls == [EVENT] * 3
+    assert consumer.stats.handled == 1
+    assert backend.commits == 1
+    assert dlq.sent == []

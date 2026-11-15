@@ -32,20 +32,20 @@ set -euo pipefail
 RPK=(rpk -X "brokers=${KAFKA_BROKERS}" -X "admin.hosts=${REDPANDA_ADMIN_HOSTS}")
 
 log() {
-  printf '{"service":"redpanda-init","level":"%s","event":"%s"%s}\n' \
+    printf '{"service":"redpanda-init","level":"%s","event":"%s"%s}\n' \
     "$1" "$2" "${3:+,$3}"
 }
 
 # name|retention_ms
 TOPICS=(
-  "${TOPIC_RAW:-content.raw}|${TOPIC_RETENTION_MS}"
-  "${TOPIC_NLP_RESULTS:-content.nlp.results}|${TOPIC_RETENTION_MS}"
-  "${TOPIC_CV_RESULTS:-content.cv.results}|${TOPIC_RETENTION_MS}"
-  "${TOPIC_EMBEDDING_RESULTS:-content.embedding.results}|${TOPIC_RETENTION_MS}"
-  "${TOPIC_DECISIONS:-content.decisions}|${TOPIC_RETENTION_MS}"
-  "${TOPIC_AUDIT:-content.audit}|${TOPIC_RETENTION_MS}"
-  "${TOPIC_GROUND_TRUTH:-content.ground_truth}|${TOPIC_RETENTION_MS}"
-  "${TOPIC_DLQ:-content.dlq}|${TOPIC_DLQ_RETENTION_MS}"
+    "${TOPIC_RAW:-content.raw}|${TOPIC_RETENTION_MS}"
+    "${TOPIC_NLP_RESULTS:-content.nlp.results}|${TOPIC_RETENTION_MS}"
+    "${TOPIC_CV_RESULTS:-content.cv.results}|${TOPIC_RETENTION_MS}"
+    "${TOPIC_EMBEDDING_RESULTS:-content.embedding.results}|${TOPIC_RETENTION_MS}"
+    "${TOPIC_DECISIONS:-content.decisions}|${TOPIC_RETENTION_MS}"
+    "${TOPIC_AUDIT:-content.audit}|${TOPIC_RETENTION_MS}"
+    "${TOPIC_GROUND_TRUTH:-content.ground_truth}|${TOPIC_RETENTION_MS}"
+    "${TOPIC_DLQ:-content.dlq}|${TOPIC_DLQ_RETENTION_MS}"
 )
 
 "${RPK[@]}" cluster config set auto_create_topics_enabled false >/dev/null
@@ -53,36 +53,36 @@ log info auto_create_topics_disabled
 
 # Current partition count of a topic, or empty if it does not exist.
 current_partitions() {
-  "${RPK[@]}" topic list 2>/dev/null |
-    awk -v t="$1" 'NR > 1 && $1 == t { print $2 }'
+    "${RPK[@]}" topic list 2>/dev/null \
+    | awk -v t="$1" 'NR > 1 && $1 == t { print $2 }'
 }
 
 for entry in "${TOPICS[@]}"; do
-  topic="${entry%%|*}"
-  retention="${entry##*|}"
-  existing="$(current_partitions "${topic}")"
-
-  if [[ -z "${existing}" ]]; then
-    "${RPK[@]}" topic create "${topic}" \
-      --partitions "${TOPIC_PARTITIONS}" \
-      --replicas "${TOPIC_REPLICATION_FACTOR}" \
-      --topic-config "retention.ms=${retention}" \
-      --topic-config "cleanup.policy=delete" >/dev/null
-    log info topic_created "\"topic\":\"${topic}\",\"partitions\":${TOPIC_PARTITIONS},\"retention_ms\":${retention}"
-    continue
-  fi
-
-  "${RPK[@]}" topic alter-config "${topic}" \
+    topic="${entry%%|*}"
+    retention="${entry##*|}"
+    existing="$(current_partitions "${topic}")"
+    
+    if [[ -z "${existing}" ]]; then
+        "${RPK[@]}" topic create "${topic}" \
+        --partitions "${TOPIC_PARTITIONS}" \
+        --replicas "${TOPIC_REPLICATION_FACTOR}" \
+        --topic-config "retention.ms=${retention}" \
+        --topic-config "cleanup.policy=delete" >/dev/null
+        log info topic_created "\"topic\":\"${topic}\",\"partitions\":${TOPIC_PARTITIONS},\"retention_ms\":${retention}"
+        continue
+    fi
+    
+    "${RPK[@]}" topic alter-config "${topic}" \
     --set "retention.ms=${retention}" >/dev/null
-
-  if ((existing < TOPIC_PARTITIONS)); then
-    "${RPK[@]}" topic add-partitions "${topic}" \
-      --num "$((TOPIC_PARTITIONS - existing))" >/dev/null
-    log info topic_partitions_added "\"topic\":\"${topic}\",\"from\":${existing},\"to\":${TOPIC_PARTITIONS}"
-  elif ((existing > TOPIC_PARTITIONS)); then
-    log warning topic_has_more_partitions_than_configured "\"topic\":\"${topic}\",\"partitions\":${existing},\"configured\":${TOPIC_PARTITIONS}"
-  fi
-  log info topic_converged "\"topic\":\"${topic}\",\"retention_ms\":${retention}"
+    
+    if (( existing < TOPIC_PARTITIONS )); then
+        "${RPK[@]}" topic add-partitions "${topic}" \
+        --num "$(( TOPIC_PARTITIONS - existing ))" >/dev/null
+        log info topic_partitions_added "\"topic\":\"${topic}\",\"from\":${existing},\"to\":${TOPIC_PARTITIONS}"
+        elif (( existing > TOPIC_PARTITIONS )); then
+        log warning topic_has_more_partitions_than_configured "\"topic\":\"${topic}\",\"partitions\":${existing},\"configured\":${TOPIC_PARTITIONS}"
+    fi
+    log info topic_converged "\"topic\":\"${topic}\",\"retention_ms\":${retention}"
 done
 
 log info topics_ready "\"count\":${#TOPICS[@]}"
