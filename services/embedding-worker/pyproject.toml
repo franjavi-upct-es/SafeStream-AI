@@ -1,0 +1,32 @@
+# services/embedding-worker/pyproject.toml
+# embedding-worker: text -> sentence embedding -> Qdrant + nearest sanctioned
+# neighbours on content.embedding.results (ADR-0016).
+
+[project]
+name = "safestream-embedding-worker"
+version = "0.1.0"
+description = "SafeStream AI embedding worker"
+requires-python = ">=3.12"
+dependencies = [
+  "safestream-common",    # consumer, producer, worker shell, contracts
+  "safestream-db",        # model_results persistence, decision lookup
+  "safestream-ml",        # SentenceTransformers wrapper and models.yaml
+  "safestream-vectors",   # the Qdrant collection (only writer)
+  "uvicorn>=0.32,<1",     # ASGI server for probes and /v1/embed
+]
+
+[project.scripts]
+embedding-worker = "embedding_worker.__main__:main"
+
+[tool.uv.sources]
+safestream-common = { workspace = true }
+safestream-db = { workspace = true }
+safestream-ml = { workspace = true }
+safestream-vectors = { workspace = true }
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["embedding_worker"]

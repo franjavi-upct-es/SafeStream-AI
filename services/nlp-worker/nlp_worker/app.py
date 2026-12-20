@@ -39,7 +39,9 @@ def create_app(
     exit_on_crash: bool = False,
 ) -> FastAPI:
     """Production passes only settings; tests inject the I/O edges."""
-    spec = load_models_config(settings.worker.models_config_path).require("nlp")
+    spec = load_models_config(settings.worker.models_config_path).require(
+        "nlp"
+    )
 
     async def setup(tracer: Tracer) -> WorkerRuntime:
         if settings.worker.torch_threads:

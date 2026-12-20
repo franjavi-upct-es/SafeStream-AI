@@ -226,7 +226,11 @@ class SyntheticImageSource:
             mime_type="image/png",
             extension="png",
             source="image-dataset",
-            metadata={"dataset": "synthetic", "width": width, "height": height},
+            metadata={
+                "dataset": "synthetic",
+                "width": width,
+                "height": height,
+            },
         )
 
 

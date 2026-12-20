@@ -13,7 +13,8 @@ from typing import Literal, Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-Task = Literal["multi_label", "single_label"]
+Task = Literal["multi_label", "single_label", "embedding"]
+WorkerName = Literal["nlp", "cv", "embedding"]
 
 _URI = re.compile(r"^(hf://[A-Za-z0-9][\w.-]*/[\w.-]+|file:///.+)$")
 _CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -27,7 +28,9 @@ class ModelSpec(BaseModel):
         max_length=256,
         description="Registry name recorded in results",
     )
-    uri: str = Field(description="hf://<org>/<repo> or file:///<absolute path>")
+    uri: str = Field(
+        description="hf://<org>/<repo> or file:///<absolute path>"
+    )
     revision: str | None = Field(
         default=None, description="Hub commit SHA; required for hf:// URIs"
     )
@@ -39,6 +42,12 @@ class ModelSpec(BaseModel):
     task: Task
     max_length: int = Field(
         default=256, ge=8, le=4096, description="Text models only"
+    )
+    dimension: int | None = Field(
+        default=None,
+        ge=1,
+        le=65536,
+        description="Embedding models only: expected vector size, checked at load",
     )
     label_map: dict[str, str] = Field(
         default_factory=dict, description="Model label -> SafeStream category"
@@ -59,6 +68,14 @@ class ModelSpec(BaseModel):
         ):
             raise ValueError(
                 f"{self.name}: hf:// models must pin a commit SHA revision"
+            )
+        if self.task == "embedding" and (self.label_map or self.ignore_labels):
+            raise ValueError(
+                f"{self.name}: embedding models have no labels to map or ignore"
+            )
+        if self.task != "embedding" and self.dimension is not None:
+            raise ValueError(
+                f"{self.name}: `dimension` is for embedding models"
             )
         bad = [c for c in self.label_map.values() if not _CATEGORY.match(c)]
         if bad:
@@ -81,8 +98,23 @@ class ModelsConfig(BaseModel):
 
     nlp: ModelSpec | None = None
     cv: ModelSpec | None = None
+    embedding: ModelSpec | None = None
 
-    def require(self, worker: Literal["nlp", "cv"]) -> ModelSpec:
+    @model_validator(mode="after")
+    def _tasks_match_workers(self) -> Self:
+        for worker in ("nlp", "cv", "embedding"):
+            spec = getattr(self, worker)
+            if spec is None:
+                continue
+            is_embedding = spec.task == "embedding"
+            if is_embedding != (worker == "embedding"):
+                raise ValueError(
+                    f"`{worker}` entry has task {spec.task!r}, which that worker "
+                    "cannot serve"
+                )
+        return self
+
+    def require(self, worker: WorkerName) -> ModelSpec:
         spec = getattr(self, worker)
         if spec is None:
             raise ValueError(f"models config has no `{worker}` entry")

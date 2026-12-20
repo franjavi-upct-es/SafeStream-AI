@@ -85,7 +85,9 @@ def test_nlp_finetune_writes_a_servable_model_and_report(
     )
 
     assert report["train_rows"] == 36 and report["validation_rows"] == 4
-    assert json.loads((out / "training_report.json").read_text())["epochs"] == 2
+    assert (
+        json.loads((out / "training_report.json").read_text())["epochs"] == 2
+    )
     served = TextClassifier.load(
         ModelSpec(
             name="ft", uri=f"file://{out}", task="multi_label", max_length=16

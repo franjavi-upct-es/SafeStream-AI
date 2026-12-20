@@ -8,7 +8,7 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
-_ROLE = re.compile(r"^[a-z_][a-z0-9_]{0,62}")
+_ROLE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 _CONFIG = SettingsConfigDict(
     env_prefix="POSTGRES_",
@@ -54,7 +54,7 @@ class AppRoleSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _valid_role_name(self) -> Self:
-        if not _ROLE.match(self.app_user):
+        if not _ROLE.fullmatch(self.app_user):
             raise ValueError(
                 "POSTGRES_APP_USER must be a lowercase identifier "
                 "([a-z_][a-z0-9_]*, at most 63 characters)"

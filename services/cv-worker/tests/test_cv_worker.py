@@ -282,7 +282,10 @@ def test_worker_scores_images_and_dead_letters_missing_media(
     with TestClient(app) as client:
         wait_until(
             lambda: (
-                client.get("/status").json().get("consumer", {}).get("received")
+                client.get("/status")
+                .json()
+                .get("consumer", {})
+                .get("received")
                 == 3
             )
         )

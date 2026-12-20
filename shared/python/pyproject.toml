@@ -20,6 +20,9 @@ dependencies = [
   "fastapi>=0.115,<1",                             # shared /healthz and /readyz router (rule 9)
 ]
 
+[project.optional-dependencies]
+s3 = ["boto3>=1.35,<2"]  # object storage client (safestream_common.s3)
+
 [build-system]
 requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"

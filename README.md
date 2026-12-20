@@ -5,11 +5,12 @@ through a Kafka-compatible event backbone into specialised inference workers; a
 single decision engine turns their results into auditable verdicts that human
 reviewers can inspect, search semantically and correct.
 
-> **Status: v2 rebuild — Phase 2 (inference workers) complete.** Content flows
-> from the producer through the NLP and CV workers into PostgreSQL and the
-> results topics. The decision engine arrives in Phase 3. The v1 implementation
-> was retired (ADR-0007) and remains in git history. See
-> [ROADMAP.md](ROADMAP.md).
+> **Status: v2 rebuild — Phase 3 (decision engine and semantic search)
+> complete.** Content flows from the producer through the NLP, CV and embedding
+> workers to one reproducible verdict per item on `content.decisions`, and
+> moderated text is searchable semantically through the API gateway. The audit
+> UI and live stream arrive in Phase 4. The v1 implementation was retired
+> (ADR-0007) and remains in git history. See [ROADMAP.md](ROADMAP.md).
 
 ## Documentation
 
@@ -33,6 +34,14 @@ reviewers can inspect, search semantically and correct.
   (`model_results`) and publish it to `content.nlp.results` /
   `content.cv.results`. Redeliveries are not re-scored; bad messages go to
   `content.dlq`.
+- **`embedding-worker`** — embeds text with `all-MiniLM-L6-v2`, indexes it in
+  Qdrant (no text stored there) and reports near-duplicates of already
+  sanctioned content.
+- **`decision-engine`** — joins the results per item, applies the versioned
+  policy in `shared/config/policies.yaml` and publishes the only verdicts on
+  `content.decisions`, each stored with its scores, thresholds, policy and model
+  versions so it can be recomputed.
+- **`api-gateway`** — `GET /v1/search?q=` semantic search, behind API keys.
 - **Model code** — `ml/`: predictors, fine-tuning scripts (DistilBERT, ViT) and
   metrics.
 - **Event contracts** — `shared/schemas/`: JSON Schemas (draft 2020-12) for
@@ -42,7 +51,8 @@ reviewers can inspect, search semantically and correct.
   validating Kafka producer, a consumer with retries and DLQ, the worker shell,
   `/healthz` and `/readyz`).
 - **`safestream-db`** — `shared/db/`: schema, Alembic migrations and the
-  `db-migrate` job.
+  `db-migrate` job. **`safestream-vectors`** — `shared/vectors/`: the Qdrant
+  collection.
 - **CI** — lint, strict typing, unit tests, schema/model parity, Compose and
   shell checks, and an integration smoke test against the running stack.
 
@@ -54,22 +64,34 @@ Requires Docker Engine 24+ with Compose v2, [uv](https://docs.astral.sh/uv/) ≥
 ```bash
 cp .env.example .env     # local placeholders; change the passwords for shared use
 make up                  # build and start core + ml (first run compiles MinIO and
-                         # downloads ~800 MB of model weights into a volume)
+                         # downloads ~900 MB of model weights into a volume)
 make health              # every service healthy, init jobs exited 0
 make smoke               # integration tests against the running stack
-make latency             # p50/p95/p99 latency per worker
+make latency             # p50/p95/p99 per worker and event-to-decision
 make down                # stop (add `make clean` to delete volumes)
 ```
 
 With the default `.env`:
 
-| What                   | Where                                                              |
-| ---------------------- | ------------------------------------------------------------------ |
-| Producer status        | `http://127.0.0.1:8101/status` (also `/healthz`, `/readyz`)        |
-| NLP / CV worker status | `http://127.0.0.1:8102/status`, `http://127.0.0.1:8103/status`     |
-| Kafka (host)           | `localhost:19092`                                                  |
-| MinIO console          | `http://127.0.0.1:9001` (root credentials from `.env`)             |
-| Redpanda Console       | `http://127.0.0.1:8088`; start with `COMPOSE_PROFILES=dev make up` |
+| What                               | Where                                                                                       |
+| ---------------------------------- | ------------------------------------------------------------------------------------------- |
+| Producer status                    | `http://127.0.0.1:8101/status` (also `/healthz`, `/readyz`)                                 |
+| NLP / CV / embedding worker status | `http://127.0.0.1:8102/status`, `:8103/status`, `:8104/status`                              |
+| Decision engine status             | `http://127.0.0.1:8105/status` (policy version and hash, counters)                          |
+| Semantic search                    | `curl -H "X-API-Key: $GATEWAY_SMOKE_API_KEY" "http://127.0.0.1:8000/v1/search?q=you+idiot"` |
+| Kafka (host)                       | `localhost:19092`                                                                           |
+| MinIO console                      | `http://127.0.0.1:9001` (root credentials from `.env`)                                      |
+| Redpanda Console                   | `http://127.0.0.1:8088`; start with `COMPOSE_PROFILES=dev make up`                          |
+
+The local key in `.env.example` is a placeholder. Create real ones with
+`make api-key NAME=<client> SCOPES=read` and put the printed entry in
+`GATEWAY_API_KEYS`.
+
+### Changing the policy
+
+Edit `shared/config/policies.yaml` **and bump its `version`**, then restart
+`decision-engine`. Reusing a version with different content stops the engine at
+start-up (the version and its hash are recorded in `policy_versions`).
 
 ### Using real datasets
 

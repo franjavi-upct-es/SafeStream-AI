@@ -8,8 +8,7 @@ version = "0.1.0"
 description = "SafeStream AI image inference worker"
 requires-python = ">=3.12"
 dependencies = [
-  "safestream-common",      # consumer, handler, health, S3 client factory
-  "boto3>=1.35,<2",         # S3 API client and botocore exceptions
+  "safestream-common[s3]", # consumer, handler, health, S3 client
   "safestream-db",         # model_results persistence
   "safestream-ml",         # image predictor, decoding limits, models.yaml
   "uvicorn>=0.32,<1",      # ASGI server for the probes

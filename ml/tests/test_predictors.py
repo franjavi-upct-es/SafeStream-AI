@@ -2,6 +2,7 @@
 """Text and image predictors on tiny models: shapes, ranges, preprocessing."""
 
 import io
+import math
 
 import pytest
 from PIL import Image
@@ -12,8 +13,12 @@ from safestream_ml.inference.cv_predictor import (
     InvalidImage,
     decode_image,
 )
+from safestream_ml.inference.embedding_predictor import (
+    EmbeddingDimensionMismatch,
+    TextEmbedder,
+)
 from safestream_ml.inference.nlp_predictor import TextClassifier
-from safestream_ml.testing import JIGSAW_LABELS
+from safestream_ml.testing import JIGSAW_LABELS, TINY_EMBEDDING_DIMENSION
 
 
 @pytest.fixture(scope="module")
@@ -134,3 +139,41 @@ def test_library_logs_only_reach_the_root_logger(
             h for h in library.handlers if type(h) is logging.StreamHandler
         ], name
         assert library.propagate is True
+
+
+# -- embeddings ------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def embedder(tiny_config: ModelsConfig) -> TextEmbedder:
+    return TextEmbedder.load(tiny_config.require("embedding"))
+
+
+def test_embeddings_are_unit_vectors_of_the_declared_dimension(
+    embedder: TextEmbedder,
+) -> None:
+    vectors = embedder.embed(["hello world", "you are an idiot"])
+    assert embedder.dimension == TINY_EMBEDDING_DIMENSION
+    assert [len(v) for v in vectors] == [TINY_EMBEDDING_DIMENSION] * 2
+    for vector in vectors:
+        assert math.fsum(x * x for x in vector) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_identical_texts_embed_identically_and_batching_is_stable(
+    embedder: TextEmbedder,
+) -> None:
+    texts = ["hello world", "great photo of the harbour", "hello world"]
+    batch = embedder.embed(texts)
+    singles = [embedder.embed([t])[0] for t in texts]
+    for a, b in zip(batch, singles, strict=True):
+        assert a == pytest.approx(b, abs=1e-5)
+    assert batch[0] == pytest.approx(batch[2], abs=1e-6)
+    assert embedder.embed([]) == []
+
+
+def test_dimension_mismatch_is_rejected(tiny_config: ModelsConfig) -> None:
+    spec = tiny_config.require("embedding").model_copy(
+        update={"dimension": 384}
+    )
+    with pytest.raises(EmbeddingDimensionMismatch, match="384"):
+        TextEmbedder.load(spec)

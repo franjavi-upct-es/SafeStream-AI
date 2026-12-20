@@ -181,7 +181,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--train-csv", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
-    p.add_argument("--base-model", default="distilbert/distilbert-base-uncased")
+    p.add_argument(
+        "--base-model", default="distilbert/distilbert-base-uncased"
+    )
     p.add_argument(
         "--base-revision", default=None, help="Hub commit SHA to pin"
     )

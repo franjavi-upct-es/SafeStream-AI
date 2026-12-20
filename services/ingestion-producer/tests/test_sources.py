@@ -163,7 +163,10 @@ def test_image_directory_yields_supported_files_in_order(
 
     items = list(ImageDirectorySource(tmp_path, max_bytes=1_000_000))
 
-    assert [i.metadata["filename"] for i in items] == ["b.PNG", "nested/a.jpeg"]
+    assert [i.metadata["filename"] for i in items] == [
+        "b.PNG",
+        "nested/a.jpeg",
+    ]
     assert [i.mime_type for i in items] == ["image/png", "image/jpeg"]
     assert [i.extension for i in items] == ["png", "jpg"]
     assert all(i.metadata["dataset"] == "directory" for i in items)

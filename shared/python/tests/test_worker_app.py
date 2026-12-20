@@ -22,7 +22,12 @@ from safestream_common.consumer import ContractConsumer, Record
 from safestream_common.inference import Prediction
 from safestream_common.kafka import ContractProducer
 from safestream_common.retry import RetryPolicy
-from safestream_common.schemas import ContentEvent, ModelRef, ModelResult, parse
+from safestream_common.schemas import (
+    ContentEvent,
+    ModelRef,
+    ModelResult,
+    parse,
+)
 from safestream_common.testing import (
     FakeConsumerBackend,
     FakeProducerBackend,
@@ -134,6 +139,15 @@ def test_probes_answer_while_preparing_then_turn_ready() -> None:
     assert fx.closed is True
 
 
+def test_shutdown_while_preparing_does_not_wait_for_prepare() -> None:
+    fx = Fixture()  # never released: prepare would spin forever
+    started = time.monotonic()
+    with client(fx) as c:
+        assert c.get("/status").json()["phase"] == "preparing"
+    assert time.monotonic() - started < 5
+    assert fx.closed is True
+
+
 def test_prepare_crash_is_reported() -> None:
     fx = Fixture(prepare_fails=True)
     fx.release = True
@@ -145,7 +159,7 @@ def test_prepare_crash_is_reported() -> None:
     assert fx.closed is True
 
 
-# -- inference_runtime ----------------------------------------------------------
+# -- inference_runtime --------------------------------------------------------
 
 
 def test_inference_runtime_consumes_after_the_model_loads() -> None:
@@ -220,3 +234,73 @@ def test_inference_runtime_consumes_after_the_model_loads() -> None:
     assert parse(ModelResult, message["value"]).scores == {"toxic": 0.9}
     assert closed == [True]
     assert producer_backend.started is False
+
+
+def test_extra_consumers_and_background_loops_run_and_report() -> None:
+    from dataclasses import replace
+
+    fx = Fixture()
+    fx.release = True
+    extra_backend = FakeConsumerBackend(
+        batches=[[record_of(ContentEvent.new_text("extra", source="api"))]]
+    )
+    ticks: list[int] = []
+
+    async def background(stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            ticks.append(1)
+            await asyncio.sleep(0.01)
+
+    async def setup(tracer: Tracer) -> WorkerRuntime:
+        runtime = await fx.setup(tracer)
+        extra = ContractConsumer(
+            extra_backend,
+            model=ContentEvent,
+            handler=fx.handle,
+            dlq_producer=ContractProducer(FakeProducerBackend()),
+            dlq_topic="content.dlq",
+            service="unit",
+            group_id="unit-extra",
+            retry_policy=RetryPolicy(attempts=1),
+        )
+        await extra.start()
+        return replace(
+            runtime,
+            extra_consumers={"decisions": extra},
+            background=[background],
+        )
+
+    app = create_worker_app(
+        ServiceSettings(service_name="unit-worker"),
+        setup,
+        tracer_provider=TracerProvider(),
+    )
+    with TestClient(app) as c:
+        wait_until(lambda: len(fx.handled) == 2 and ticks)
+        ready = c.get("/readyz").json()
+        status = c.get("/status").json()
+
+    assert ready["checks"]["consumer_decisions"] == "ok"
+    assert status["consumer_decisions"]["handled"] == 1
+
+
+def test_a_crashing_background_loop_crashes_the_worker() -> None:
+    from dataclasses import replace
+
+    fx = Fixture()
+    fx.release = True
+
+    async def broken(stop: asyncio.Event) -> None:
+        raise RuntimeError("sweeper exploded")
+
+    async def setup(tracer: Tracer) -> WorkerRuntime:
+        return replace(await fx.setup(tracer), background=[broken])
+
+    app = create_worker_app(
+        ServiceSettings(service_name="unit-worker"),
+        setup,
+        tracer_provider=TracerProvider(),
+    )
+    with TestClient(app) as c:
+        wait_until(lambda: c.get("/status").json()["phase"] == "crashed")
+        assert "sweeper exploded" in c.get("/status").json()["error"]

@@ -50,9 +50,7 @@ _UUID_PATTERN = (
     r"[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 _CATEGORY_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
-_IDEMPOTENCY_PATTERN = (
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,9}$"
-)
+_IDEMPOTENCY_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,9}$"
 _S3_URI_PATTERN = r"^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/.+$"
 
 
@@ -68,7 +66,9 @@ Uuid = Annotated[UUID, BeforeValidator(_canonical_uuid)]
 Category = Annotated[str, StringConstraints(pattern=_CATEGORY_PATTERN)]
 Probability = Annotated[float, Field(ge=0.0, le=1.0)]
 ScoreMap = dict[Category, Probability]
-IdempotencyKey = Annotated[str, StringConstraints(pattern=_IDEMPOTENCY_PATTERN)]
+IdempotencyKey = Annotated[
+    str, StringConstraints(pattern=_IDEMPOTENCY_PATTERN)
+]
 S3Uri = Annotated[
     str, StringConstraints(pattern=_S3_URI_PATTERN, max_length=1024)
 ]
@@ -318,7 +318,9 @@ class AuditEvent(Contract):
     @model_validator(mode="after")
     def _final_decision_iff_overturn(self) -> Self:
         if (self.action == "overturn") != (self.final_decision is not None):
-            raise ValueError("final_decision is present iff action is overturn")
+            raise ValueError(
+                "final_decision is present iff action is overturn"
+            )
         return self
 
 
@@ -485,8 +487,8 @@ def _registry() -> referencing.Registry[Any]:
                 referencing.jsonschema.DRAFT202012.create_resource(doc),
             )
         )
-    registry: referencing.Registry[Any] = referencing.Registry().with_resources(
-        resources
+    registry: referencing.Registry[Any] = (
+        referencing.Registry().with_resources(resources)
     )
     return registry
 
@@ -595,7 +597,9 @@ def check(examples_dir: Path | None = None) -> list[str]:
 
 
 def _main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m safestream_common.schemas")
+    parser = argparse.ArgumentParser(
+        prog="python -m safestream_common.schemas"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", help="validate schemas, examples and model parity")
     args = parser.parse_args(argv)

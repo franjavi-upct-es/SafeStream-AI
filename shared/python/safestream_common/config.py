@@ -127,6 +127,23 @@ class ObjectStorageSettings(BaseSettings):
     force_path_style: bool = True
 
 
+class QdrantSettings(BaseSettings):
+    """Vector store connection (environment prefix `QDRANT_`, ADR-0002).
+
+    Writers (embedding-worker) get the read-write key; readers (api-gateway)
+    the read-only key. Both are required: Qdrant never runs without auth.
+    """
+
+    model_config = SettingsConfigDict(**_BASE_CONFIG, env_prefix="QDRANT_")
+
+    url: str = Field(min_length=1)
+    api_key: SecretStr
+    collection: str = Field(
+        default="moderated_content_embeddings", min_length=1
+    )
+    timeout_s: float = Field(default=10.0, gt=0)
+
+
 class TopicSettings(BaseSettings):
     """Topic names (ARCHITECTURE.md section 5). Override with TOPIC_<NAME>."""
 

@@ -66,24 +66,41 @@ latency is measured locally.
 Jigsaw training split; add an image model covering violence and other non-sexual
 categories (Phase 5 model quality).
 
-## Phase 3 — Weeks 5–6: Decision Engine and Semantic Search
+## Phase 3 — Weeks 5–6: Decision Engine and Semantic Search ✅
 
 **Goals:** final decisions and vector retrieval.
 
-- Implement `decision-engine` to join NLP/CV/embedding results by `content_id`.
-- Add configurable policy thresholds in `shared/config/policies.yaml`.
-- Implement `embedding-worker` with SentenceTransformers and Qdrant upsert.
-- Build semantic search endpoint `GET /v1/search?q=`.
-- Store policy version and model versions with every decision.
+- [x] Implement `decision-engine` to join NLP/CV/embedding results per content
+      revision, with join state in PostgreSQL, a timeout sweeper and
+      `incomplete_results` fail-safe (ADR-0015).
+- [x] Add configurable policy thresholds in `shared/config/policies.yaml`
+      (per-category bands, required workers, timeout, semantic override).
+- [x] Implement `embedding-worker` with SentenceTransformers
+      (`all-MiniLM-L6-v2`, pinned) and Qdrant upsert; neighbours of sanctioned
+      items feed the semantic override (ADR-0016).
+- [x] Build semantic search endpoint `GET /v1/search?q=` in a first
+      `api-gateway` (scoped API keys, Qdrant read-only key).
+- [x] Store policy version and model versions with every decision;
+      `policy_versions` records each version with its content hash.
 
 **Exit criteria:** final decisions are reproducible; semantic search returns
-Qdrant results; policy changes are auditable.
+Qdrant results; policy changes are auditable. Checked by
+`tests/integration/test_phase3_decisions.py` (recomputes stored decisions,
+compares the registered policy hash, searches Qdrant through the gateway).
+
+**Carried forward:** per-service database roles (today every service shares the
+application role, so only code review keeps other services from writing
+`decisions`) and Kafka topic ACLs for the single-writer rule (Phase 5 security);
+image embeddings; using human-reviewed outcomes instead of machine verdicts for
+the semantic override (Phase 4 audit); throughput beyond ~2 events/s with real
+models on 2 vCPUs (Phase 6 scaling).
 
 ## Phase 4 — Weeks 7–8: API, WebSocket, and Audit UI
 
 **Goals:** operator-ready triage and audit workflows.
 
-- Build FastAPI API gateway with API-key auth and Redis rate limiting.
+- Extend the FastAPI API gateway (search and static API keys since Phase 3) with
+  ingestion, decision lookup, an `api_clients` table and Redis rate limiting.
 - Implement `WS /ws/stream` and Redis pub/sub fan-out.
 - Build React/Vite/Tailwind Triage View with severity colors and NLP
   highlighting.

@@ -1,0 +1,322 @@
+# shared/vectors/safestream_vectors/store.py
+"""The `moderated_content_embeddings` collection (ARCHITECTURE.md section 7).
+
+One point per content item: the point id is the `content_id`, so a new
+revision replaces the previous vector. The payload never contains the text
+itself, only what search and the decision policy filter on:
+
+    content_id, idempotency_key, source, content_type, created_at,
+    decision ("pending" until content.decisions says otherwise), category,
+    policy_version, model_version
+
+Only embedding-worker writes (read-write key). Readers such as the
+api-gateway connect with Qdrant's read-only key, so a bug there cannot
+change the index.
+
+Every query filters on `model_version`: vectors from different embedding
+models live in different spaces and must never be compared.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from qdrant_client import AsyncQdrantClient, models
+
+from safestream_common.config import QdrantSettings
+from safestream_common.logging import get_logger
+from safestream_common.schemas import (
+    ContentEvent,
+    Decision,
+    DecisionValue,
+    Neighbour,
+)
+
+_log = get_logger(__name__)
+
+PENDING = "pending"
+StoredDecision = DecisionValue | Literal["pending"]
+SANCTIONED: tuple[DecisionValue, ...] = ("block", "review_required")
+_KEYWORD_FIELDS = (
+    "idempotency_key",
+    "source",
+    "content_type",
+    "decision",
+    "category",
+    "model_version",
+)
+
+
+class CollectionMismatch(RuntimeError):
+    """The collection exists with another vector size or distance."""
+
+
+@dataclass(frozen=True, slots=True)
+class SearchHit:
+    content_id: UUID
+    similarity: float
+    decision: StoredDecision
+    category: str | None
+    source: str
+    content_type: str
+    created_at: datetime
+    policy_version: str | None
+
+
+def create_client(settings: QdrantSettings) -> AsyncQdrantClient:
+    return AsyncQdrantClient(
+        url=settings.url,
+        api_key=settings.api_key.get_secret_value(),
+        timeout=int(settings.timeout_s),
+        # The URL decides http/https; on API key over plain HTTP is only
+        # acceptable on the private Compose network (ARCHITECTURE.md section 10).
+        https=settings.url.startswith("https://"),
+        check_compatibility=False,
+    )
+
+
+def _similarity(score: float) -> float:
+    # Normalised vectors can score a hair above 1.0 through rounding.
+    return round(min(1.0, max(-1.0, score)), 6)
+
+
+def _same_model(model_version: str) -> models.FieldCondition:
+    return models.FieldCondition(
+        key="model_version", match=models.MatchValue(value=model_version)
+    )
+
+
+class VectorStore:
+    def __init__(self, client: AsyncQdrantClient, collection: str) -> None:
+        self._client = client
+        self.collection = collection
+
+    # -- lifecycle (writer) --------------------------------------------------------------------------
+
+    async def ensure_collection(self, dimension: int) -> bool:
+        """Create the collection and its payload indexes if missing.
+
+        Returns whether it was created. Raises `CollectionMismatch` if it
+        exists with an incompatible vector configuration: switching to a
+        model with another dimension needs a new collection (a re-index).
+        """
+        created = False
+        if not await self._client.collection_exists(self.collection):
+            try:
+                await self._client.create_collection(
+                    self.collection,
+                    vectors_config=models.VectorParams(
+                        size=dimension, distance=models.Distance.COSINE
+                    ),
+                )
+                created = True
+            except Exception:
+                # Another replica may have won the race; verify below
+                if not await self._client.collection_exists(self.collection):
+                    raise
+        info = await self._client.get_collection(self.collection)
+        vectors = info.config.params.vectors
+        if not isinstance(vectors, models.VectorParams) or (
+            vectors.size != dimension
+            or vectors.distance != models.Distance.COSINE
+        ):
+            raise CollectionMismatch(
+                f"collection {self.collection!r} has vectors {vectors!r}; "
+                f"this model needs size={dimension}, distance=Cosine. "
+                "Re-index into a new collection (QDRANT_COLLECTION)."
+            )
+        for name in _KEYWORD_FIELDS:
+            await self._client.create_payload_index(
+                self.collection,
+                name,
+                field_schema=models.PayloadSchemaType.KEYWORD,
+            )
+        await self._client.create_payload_index(
+            self.collection,
+            "created_at",
+            field_schema=models.PayloadSchemaType.DATETIME,
+        )
+        _log.info(
+            "vector_collection_ready",
+            collection=self.collection,
+            dimension=dimension,
+            created=created,
+        )
+        return created
+
+    async def reachable(self) -> bool:
+        """The server answers this key (works with the read-only key)."""
+        try:
+            await self._client.get_collections()
+        except Exception:
+            return False
+        return True
+
+    async def ping(self) -> bool:
+        """Readiness: the server answers and the collection exists."""
+        try:
+            return bool(await self._client.collection_exists(self.collection))
+        except Exception:
+            return False
+
+    async def close(self) -> None:
+        await self._client.close()
+
+    # -- writes (embedding-worker only) -------------------------------------------------
+
+    async def upsert(
+        self,
+        event: ContentEvent,
+        vector: list[float],
+        *,
+        model_version: str,
+        decision: Decision | None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "content_id": str(event.content_id),
+            "idempotency_key": event.idempotency_key,
+            "source": event.source,
+            "content_type": event.content_type,
+            "created_at": event.occurred_at.isoformat(),
+            "model_version": model_version,
+            **self._decision_payload(decision),
+        }
+        await self._client.upsert(
+            self.collection,
+            points=[
+                models.PointStruct(
+                    id=str(event.content_id), vector=vector, payload=payload
+                )
+            ],
+            wait=True,
+        )
+
+    @staticmethod
+    def _decision_payload(decision: Decision | None) -> dict[str, Any]:
+        if decision is None:
+            return {
+                "decision": PENDING,
+                "category": None,
+                "policy_version": None,
+            }
+        return {
+            "decision": decision.decision,
+            "category": decision.category,
+            "policy_version": decision.policy_version,
+        }
+
+    async def set_decision(self, decision: Decision) -> None:
+        """Record a verdict on its point; a no-op when the point holds
+        another revision or does not exist (yet)."""
+        await self._client.set_payload(
+            self.collection,
+            payload=self._decision_payload(decision),
+            points=models.Filter(
+                must=[
+                    models.HasIdCondition(has_id=[str(decision.content_id)]),
+                    models.FieldCondition(
+                        key="idempotency_key",
+                        match=models.MatchValue(
+                            value=decision.idempotency_key
+                        ),
+                    ),
+                ]
+            ),
+            wait=True,
+        )
+
+    # -- reads ---------------------------------------------------------------------------
+
+    async def neighbours(
+        self,
+        vector: list[float],
+        *,
+        exclude: UUID,
+        model_version: str,
+        limit: int,
+        min_similarity: float,
+    ) -> list[Neighbour]:
+        """Most similar already-sanctioned items (input to the semantic
+        override in the decision policy)."""
+        response = await self._client.query_points(
+            self.collection,
+            query=vector,
+            query_filter=models.Filter(
+                must=[
+                    _same_model(model_version),
+                    models.FieldCondition(
+                        key="decision",
+                        match=models.MatchAny(
+                            any=[str(d) for d in SANCTIONED]
+                        ),
+                    ),
+                ],
+                must_not=[
+                    models.HasIdCondition(has_id=[str(exclude)]),
+                    models.IsEmptyCondition(
+                        is_empty=models.PayloadField(key="category")
+                    ),
+                ],
+            ),
+            limit=limit,
+            score_threshold=min_similarity,
+            with_payload=["decision", "category"],
+        )
+        return [
+            Neighbour(
+                content_id=UUID(str(point.id)),
+                similarity=_similarity(point.score),
+                category=(point.payload or {})["category"],
+                decision=(point.payload or {})["decision"],
+            )
+            for point in response.points
+        ]
+
+    async def search(
+        self,
+        vector: list[float],
+        *,
+        model_version: str,
+        limit: int,
+        decision: StoredDecision | None = None,
+        source: str | None = None,
+        min_similarity: float | None = None,
+    ) -> list[SearchHit]:
+        must: list[models.Condition] = [_same_model(model_version)]
+        if decision is not None:
+            must.append(
+                models.FieldCondition(
+                    key="decision", match=models.MatchValue(value=decision)
+                )
+            )
+        if source is not None:
+            must.append(
+                models.FieldCondition(
+                    key="source", match=models.MatchValue(value=source)
+                )
+            )
+        response = await self._client.query_points(
+            self.collection,
+            query=vector,
+            query_filter=models.Filter(must=must),
+            limit=limit,
+            score_threshold=min_similarity,
+            with_payload=True,
+        )
+        hits: list[SearchHit] = []
+        for point in response.points:
+            payload = point.payload or {}
+            hits.append(
+                SearchHit(
+                    content_id=UUID(str(point.id)),
+                    similarity=_similarity(point.score),
+                    decision=payload["decision"],
+                    category=payload.get("category"),
+                    source=payload["source"],
+                    content_type=payload["content_type"],
+                    created_at=datetime.fromisoformat(payload["created_at"]),
+                    policy_version=payload.get("policy_version"),
+                )
+            )
+        return hits

@@ -25,3 +25,5 @@ and draft an ADR here instead of guessing.
 | [0012](0012-build-minio-from-source.md)                   | Build MinIO from upstream source for local development                  | Proposed |
 | [0013](0013-model-baseline-and-serving.md)                | Config-driven Hugging Face models, pinned pretrained defaults           | Proposed |
 | [0014](0014-consumer-semantics-and-result-persistence.md) | At-least-once consumers, Postgres-backed idempotency, immutable results | Proposed |
+| [0015](0015-decision-join-and-policy.md) | Decision engine joins in PostgreSQL; versioned, hash-checked policy | Proposed |
+| [0016](0016-embeddings-and-semantic-search.md) | Embeddings in Qdrant with a single writer; search through an early api-gateway | Proposed |

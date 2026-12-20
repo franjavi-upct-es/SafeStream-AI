@@ -34,7 +34,9 @@ def test_compose_empty_strings_mean_unset(
 
 def test_jigsaw_source_needs_a_csv_path() -> None:
     with pytest.raises(ValidationError, match="PRODUCER_JIGSAW_CSV"):
-        ProducerSettings(http_port=1, events_per_second=1, text_source="jigsaw")
+        ProducerSettings(
+            http_port=1, events_per_second=1, text_source="jigsaw"
+        )
     settings = ProducerSettings(
         http_port=1,
         events_per_second=1,

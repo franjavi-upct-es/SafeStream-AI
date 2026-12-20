@@ -98,6 +98,7 @@ jobs:
                   cp .env.example .env
                   docker compose config --quiet
                   docker compose --profile dev config --quiet
+                  docker compose --profile core config --quiet
 
             - name: Compose refuses to start without .env
               run: |
@@ -109,9 +110,10 @@ jobs:
 
     # -----------------------------------------------------------------------
     # Integration: bring core + ml up from scratch and run every integration
-    # test (Phase 1 smoke, database, Phase 2 workers). The producer reads a
-    # generated Jigsaw-format CSV and the workers serve tiny random models, so
-    # nothing is downloaded and no dataset or weights are committed.
+    # test (Phase 1 smoke, database, Phase 2 workers, Phase 3 decisions and
+    # search). The producer reads a generated Jigsaw-format CSV and the workers
+    # serve tiny random models, so nothing is downloaded and no dataset or
+    # weights are committed.
     # -----------------------------------------------------------------------
     integration:
         name: Integration (core + ml stack)

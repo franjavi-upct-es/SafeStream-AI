@@ -31,7 +31,9 @@ def test_repository_models_yaml_is_valid_and_pinned() -> None:
     nlp, cv = config.require("nlp"), config.require("cv")
     assert nlp.uri == "hf://unitary/toxic-bert" and nlp.task == "multi_label"
     assert cv.task == "single_label" and cv.ignore_labels == ["normal"]
-    for model in (nlp, cv):
+    embedding = config.require("embedding")
+    assert embedding.task == "embedding" and embedding.dimension == 384
+    for model in (nlp, cv, embedding):
         assert model.revision and len(model.revision) == 40
 
 
@@ -106,4 +108,27 @@ def test_unknown_config_keys_are_rejected(tmp_path: Path) -> None:
         "nlp:\n  name: x\n  uri: file:///m\n  task: multi_label\n  thresold: 0.5\n"
     )
     with pytest.raises(ValidationError):
+        load_models_config(path)
+
+
+def test_embedding_specs_take_a_dimension_and_no_labels() -> None:
+    assert spec(task="embedding", dimension=384).dimension == 384
+    with pytest.raises(ValidationError, match="no labels"):
+        spec(task="embedding", ignore_labels=["normal"])
+    with pytest.raises(ValidationError, match="for embedding models"):
+        spec(dimension=384)
+
+
+@pytest.mark.parametrize(
+    ("worker", "task"),
+    [("nlp", "embedding"), ("embedding", "multi_label")],
+)
+def test_each_worker_entry_needs_a_task_it_can_serve(
+    tmp_path: Path, worker: str, task: str
+) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        f"{worker}:\n  name: x\n  uri: file:///m\n  task: {task}\n"
+    )
+    with pytest.raises(ValidationError, match="cannot serve"):
         load_models_config(path)

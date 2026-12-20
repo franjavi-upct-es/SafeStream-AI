@@ -36,7 +36,9 @@ def upgrade() -> None:
             "scores", postgresql.JSONB(astext_type=sa.Text()), nullable=True
         ),
         sa.Column(
-            "neighbours", postgresql.JSONB(astext_type=sa.Text()), nullable=True
+            "neighbours",
+            postgresql.JSONB(astext_type=sa.Text()),
+            nullable=True,
         ),
         sa.Column("latency_ms", sa.Float(), nullable=False),
         sa.Column(

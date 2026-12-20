@@ -85,7 +85,9 @@ def test_level_filtering(stream: io.StringIO) -> None:
     assert [r["event"] for r in lines(stream)] == ["shown"]
 
 
-def test_reconfiguring_does_not_duplicate_handlers(stream: io.StringIO) -> None:
+def test_reconfiguring_does_not_duplicate_handlers(
+    stream: io.StringIO,
+) -> None:
     configure_logging("test-service", "INFO", stream=stream)
     get_logger("unit").info("once")
     assert len(lines(stream)) == 1

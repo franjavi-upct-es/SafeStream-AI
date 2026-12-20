@@ -1,0 +1,64 @@
+# services/decision-engine/Dockerfile
+# Build context: repository root.
+#
+#   docker build -f services/decision-engine/Dockerfile .
+
+ARG PYTHON_IMAGE=python:3.12.8-slim-bookworm
+
+# ---------------------------------------------------------------------------
+# Builder: exactly what uv.lock pins into /opt/venv (no ML dependencies).
+# ---------------------------------------------------------------------------
+FROM ${PYTHON_IMAGE} AS builder
+
+ARG UV_VERSION=0.11.32
+RUN pip install --no-cache-dir "uv==${UV_VERSION}"
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PROJECT_ENVIRONMENT=/opt/venv
+
+WORKDIR /src
+
+# 1) Third-party dependencies, cached until the lockfile changes. uv needs the
+#    pyproject.toml of this package and of its workspace dependencies only.
+COPY pyproject.toml uv.lock ./
+COPY shared/python/pyproject.toml shared/python/pyproject.toml
+COPY shared/db/pyproject.toml shared/db/pyproject.toml
+COPY services/decision-engine/pyproject.toml services/decision-engine/pyproject.toml
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-workspace \
+      --package safestream-decision-engine
+
+# 2) Workspace packages, non-editable (schemas and migrations travel inside
+#    the wheels).
+COPY shared/schemas shared/schemas
+COPY shared/python shared/python
+COPY shared/db shared/db
+COPY services/decision-engine services/decision-engine
+# --no-cache: uv only invalidates a cached wheel of a local package when its
+# pyproject.toml changes, so a cache mount here would ship stale source.
+# Third-party packages are already installed, so this builds only ours.
+RUN uv sync --frozen --no-dev --no-editable --no-cache \
+      --package safestream-decision-engine
+
+# ---------------------------------------------------------------------------
+# Runtime
+# ---------------------------------------------------------------------------
+FROM ${PYTHON_IMAGE}
+
+LABEL org.opencontainers.image.title="safestream-decision-engine" \
+      org.opencontainers.image.source="https://github.com/franjavi-upct-es/SafeStream-AI"
+
+RUN groupadd --system app && useradd --system --gid app --no-create-home app
+
+COPY --from=builder /opt/venv /opt/venv
+
+ENV PATH="/opt/venv/bin:${PATH}" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER app
+WORKDIR /home/app
+
+ENTRYPOINT ["decision-engine"]

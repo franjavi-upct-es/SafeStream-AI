@@ -197,7 +197,9 @@ class IngestionPipeline:
         text_ok = self._text is not None and not self._text.exhausted
         image_ok = self._image is not None and not self._image.exhausted
         if text_ok and image_ok:
-            return "image" if self._rng.random() < self._image_ratio else "text"
+            return (
+                "image" if self._rng.random() < self._image_ratio else "text"
+            )
         if text_ok:
             return "text"
         if image_ok:
@@ -334,7 +336,9 @@ class IngestionPipeline:
         _log.info("pipeline_started", max_events=self._max_events)
         while not stop.is_set():
             if self._max_events and self.stats.attempted >= self._max_events:
-                _log.info("pipeline_max_events_reached", **self.stats.as_dict())
+                _log.info(
+                    "pipeline_max_events_reached", **self.stats.as_dict()
+                )
                 break
             await self._pacer.wait()
             nxt = self.next_item()

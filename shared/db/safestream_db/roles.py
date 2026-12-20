@@ -1,8 +1,11 @@
 # shared/db/safestream_db/roles.py
-"""The last-privilege application role.
+"""The least-privilege application role.
 
 Services connect as this role, never as the database owner. It may read and
-insert pipeline rows but never update, delete or alter them, so results stay immutable and auditable. `safestream-db migrate` keeps it in sync on every run.
+insert pipeline rows but never update, delete or alter them, so results,
+decisions and policies stay immutable and auditable. The only exception is
+the decision engine's working table, `pending_decisions`.
+`safestream-db migrate` keeps the role in sync on every run.
 """
 
 from sqlalchemy import text
@@ -13,8 +16,19 @@ from safestream_db.settings import AppRoleSettings
 # table -> privileges granted to the application role
 APP_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "model_results": ("SELECT", "INSERT"),
+    "policy_versions": ("SELECT", "INSERT"),
+    "decisions": ("SELECT", "INSERT"),
+    "pending_decisions": ("SELECT", "INSERT", "UPDATE", "DELETE"),
 }
-_REVOKED = ("UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+TABLE_PRIVILEGES = (
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+)
 
 
 async def _quote_ident(conn: AsyncConnection, name: str) -> str:
@@ -54,17 +68,22 @@ async def ensure_app_role(
             )
         )
     db_ident = await _quote_ident(conn, database)
-    await conn.execute(text(f"GRANT CONNECT ON DATABASE {db_ident} TO {ident}"))
+    await conn.execute(
+        text(f"GRANT CONNECT ON DATABASE {db_ident} TO {ident}")
+    )
     await conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {ident}"))
     return not exists
 
 
-async def grant_table_privileges(conn: AsyncConnection, role_name: str) -> None:
+async def grant_table_privileges(
+    conn: AsyncConnection, role_name: str
+) -> None:
     ident = await _quote_ident(conn, role_name)
     for table, privileges in APP_PRIVILEGES.items():
         table_ident = await _quote_ident(conn, table)
+        revoked = [p for p in TABLE_PRIVILEGES if p not in privileges]
         await conn.execute(
-            text(f"REVOKE {', '.join(_REVOKED)} ON {table_ident} FROM {ident}")
+            text(f"REVOKE {', '.join(revoked)} ON {table_ident} FROM {ident}")
         )
         await conn.execute(
             text(f"GRANT {', '.join(privileges)} ON {table_ident} TO {ident}")

@@ -3,9 +3,11 @@
 #
 # Profiles:
 #   core           Redpanda, PostgreSQL, Qdrant, Redis, MinIO, their init jobs
-#                  and the services built so far (ingestion-producer).
+#                  and the services built so far (ingestion-producer,
+#                  decision-engine, api-gateway).
 #   dev            Developer tools on top of core (Redpanda Console).
-#   ml             Inference workers (nlp-worker, cv-worker); needs core.
+#   ml             Inference workers (nlp-worker, cv-worker, embedding-worker);
+#                  needs core.
 #   observability  OTel Collector, Tempo, Prometheus, Loki, Grafana (Phase 5).
 #
 # Every value that depends on the deployment (credentials, host ports, bind
@@ -151,14 +153,17 @@ services:
         restart: "no"
 
     # ---------------------------------------------------------------------------
-    # Vector store (ADR-0002). API key required for every data endpoint;
-    # health endpoints stay open for probes.
+    # Vector store (ADR-0002, ADR-0016). API key required for every data
+    # endpoint; health endpoints stay open for probes. The read-only key can
+    # search but not write: embedding-worker holds the read-write key, the
+    # api-gateway only the read-only one.
     # ---------------------------------------------------------------------------
     qdrant:
-        image: qdrant/qdrant:v1.13.6
+        image: qdrant/qdrant:v1.20.0
         profiles: [core, dev]
         environment:
             QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?}
+            QDRANT__SERVICE__READ_ONLY_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?}
             QDRANT__TELEMETRY_DISABLED: "true"
         ports:
             - "${HOST_BIND_ADDRESS:?}:${QDRANT_HTTP_HOST_PORT:?}:6333"
@@ -335,7 +340,107 @@ services:
         restart: unless-stopped
 
     # ---------------------------------------------------------------------------
-    # ml profile: inference workers (Phase 2). Each consumes content.raw in its
+    # decision-engine: joins model results per content revision, applies
+    # shared/config/policies.yaml and is the only writer of content.decisions
+    # (rule 4, ADR-0015). Without the ml profile every item times out to
+    # review_required / incomplete_results.
+    # ---------------------------------------------------------------------------
+    decision-engine:
+        build:
+            context: .
+            dockerfile: services/decision-engine/Dockerfile
+        image: safestream/decision-engine:${SAFESTREAM_IMAGE_TAG:?}
+        profiles: [core, dev]
+        depends_on:
+            redpanda-init:
+                condition: service_completed_successfully
+            db-migrate:
+                condition: service_completed_successfully
+        environment:
+            SERVICE_NAME: decision-engine
+            SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
+            ENVIRONMENT: ${ENVIRONMENT:?}
+            LOG_LEVEL: ${LOG_LEVEL:?}
+            OTEL_ENABLED: ${OTEL_ENABLED:?}
+            OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+            KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+            KAFKA_CLIENT_ID: decision-engine
+            KAFKA_CONSUMER_GROUP_ID: decision-engine
+            POSTGRES_HOST: postgres
+            POSTGRES_PORT: "5432"
+            POSTGRES_DB: ${POSTGRES_DB:?}
+            POSTGRES_USER: ${POSTGRES_APP_USER:?}
+            POSTGRES_PASSWORD: ${POSTGRES_APP_PASSWORD:?}
+            ENGINE_HTTP_PORT: ${ENGINE_HTTP_PORT:?}
+            ENGINE_POLICY_PATH: ${POLICY_PATH:?}
+            ENGINE_SWEEP_INTERVAL_S: ${ENGINE_SWEEP_INTERVAL_S:?}
+        ports:
+            - "${HOST_BIND_ADDRESS:?}:${DECISION_ENGINE_HTTP_HOST_PORT:?}:${ENGINE_HTTP_PORT:?}"
+        volumes:
+            - ./shared/config:/config:ro
+        healthcheck:
+            <<: *healthcheck-timing
+            test:
+                - CMD
+                - python
+                - -c
+                - >-
+                    import os, urllib.request;
+                    urllib.request.urlopen(
+                    f"http://127.0.0.1:{os.environ['ENGINE_HTTP_PORT']}/readyz", timeout=4)
+        deploy:
+            resources:
+                limits: { cpus: "1.0", memory: 512M }
+        logging: *logging
+        restart: unless-stopped
+
+    # ---------------------------------------------------------------------------
+    # api-gateway: public HTTP API. Phase 3 serves GET /v1/search (API key with
+    # the `read` scope); queries are embedded by embedding-worker (ml profile)
+    # and searched in Qdrant with the read-only key (ADR-0016).
+    # ---------------------------------------------------------------------------
+    api-gateway:
+        build:
+            context: .
+            dockerfile: services/api-gateway/Dockerfile
+        image: safestream/api-gateway:${SAFESTREAM_IMAGE_TAG:?}
+        profiles: [core, dev]
+        depends_on:
+            qdrant:
+                condition: service_healthy
+        environment:
+            SERVICE_NAME: api-gateway
+            SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
+            ENVIRONMENT: ${ENVIRONMENT:?}
+            LOG_LEVEL: ${LOG_LEVEL:?}
+            OTEL_ENABLED: ${OTEL_ENABLED:?}
+            OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+            GATEWAY_HTTP_PORT: ${GATEWAY_HTTP_PORT:?}
+            GATEWAY_API_KEYS: ${GATEWAY_API_KEYS:?}
+            EMBEDDING_URL: http://embedding-worker:${WORKER_HTTP_PORT:?}
+            EMBEDDING_TOKEN: ${EMBEDDING_API_TOKEN:?}
+            QDRANT_URL: http://qdrant:6333
+            QDRANT_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?}
+        ports:
+            - "${HOST_BIND_ADDRESS:?}:${GATEWAY_HTTP_HOST_PORT:?}:${GATEWAY_HTTP_PORT:?}"
+        healthcheck:
+            <<: *healthcheck-timing
+            test:
+                - CMD
+                - python
+                - -c
+                - >-
+                    import os, urllib.request;
+                    urllib.request.urlopen(
+                    f"http://127.0.0.1:{os.environ['GATEWAY_HTTP_PORT']}/readyz", timeout=4)
+        deploy:
+            resources:
+                limits: { cpus: "1.0", memory: 512M }
+        logging: *logging
+        restart: unless-stopped
+
+    # ---------------------------------------------------------------------------
+    # ml profile: inference workers (Phases 2-3). Each consumes content.raw in its
     # own consumer group, stores results in model_results and publishes them to
     # its results topic; never to content.decisions (rule 4).
     # Models come from models.yaml; Hub weights are cached in `hf_cache`, local
@@ -422,6 +527,47 @@ services:
         volumes: *worker-volumes
         healthcheck:
             <<: *healthcheck-timing
+            start_period: 900s
+            test: *python-readyz
+        deploy:
+            resources:
+                limits: { cpus: "2.0", memory: 2G }
+        logging: *logging
+        restart: unless-stopped
+
+    # embedding-worker: sentence embeddings into Qdrant (the only writer) plus
+    # the nearest already-sanctioned neighbours on content.embedding.results;
+    # follows content.decisions to keep each point's verdict current, and
+    # serves POST /v1/embed (bearer token) for the api-gateway (ADR-0016).
+    embedding-worker:
+        build:
+            context: .
+            dockerfile: services/embedding-worker/Dockerfile
+        image: safestream/embedding-worker:${SAFESTREAM_IMAGE_TAG:?}
+        profiles: [ml]
+        depends_on:
+            redpanda-init:
+                condition: service_completed_successfully
+            db-migrate:
+                condition: service_completed_successfully
+            qdrant:
+                condition: service_healthy
+        environment:
+            <<: *worker-environment
+            SERVICE_NAME: embedding-worker
+            KAFKA_CLIENT_ID: embedding-worker
+            KAFKA_CONSUMER_GROUP_ID: embedding-worker
+            WORKER_TORCH_THREADS: ${EMBEDDING_TORCH_THREADS:-}
+            WORKER_EMBED_TOKEN: ${EMBEDDING_API_TOKEN:?}
+            WORKER_NEIGHBOUR_MIN_SIMILARITY: ${EMBEDDING_NEIGHBOUR_MIN_SIMILARITY:?}
+            QDRANT_URL: http://qdrant:6333
+            QDRANT_API_KEY: ${QDRANT_API_KEY:?}
+        ports:
+            - "${HOST_BIND_ADDRESS:?}:${EMBEDDING_WORKER_HTTP_HOST_PORT:?}:${WORKER_HTTP_PORT:?}"
+        volumes: *worker-volumes
+        healthcheck:
+            <<: *healthcheck-timing
+            # First start downloads the model (~90 MB).
             start_period: 900s
             test: *python-readyz
         deploy:

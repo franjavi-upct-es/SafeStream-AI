@@ -12,7 +12,13 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from producer_fakes import FakeKafka, FakeMedia, instant_pacer, no_sleep, seeded
+from producer_fakes import (
+    FakeKafka,
+    FakeMedia,
+    instant_pacer,
+    no_sleep,
+    seeded,
+)
 
 from ingestion_producer.pipeline import IngestionPipeline, Pacer, Stats
 from ingestion_producer.sources import ImageItem, TextItem
@@ -170,7 +176,8 @@ async def test_upload_failure_skips_the_event(
     assert kafka.sent == []
     assert stats.failed["image"] == 1
     assert (
-        stats.last_error is not None and "minio unavailable" in stats.last_error
+        stats.last_error is not None
+        and "minio unavailable" in stats.last_error
     )
 
 
@@ -180,7 +187,12 @@ async def test_transient_upload_failure_is_retried(
     media.fail_next = 2
     stats = await run(
         pipeline(
-            kafka, media, text=None, images=[IMAGE], image_ratio=1.0, attempts=3
+            kafka,
+            media,
+            text=None,
+            images=[IMAGE],
+            image_ratio=1.0,
+            attempts=3,
         )
     )
     assert stats.published["image"] == 1
@@ -289,7 +301,9 @@ async def test_image_ratio_controls_the_mix(
     assert 0.18 < share < 0.32
 
 
-def test_ratio_zero_disables_images(kafka: FakeKafka, media: FakeMedia) -> None:
+def test_ratio_zero_disables_images(
+    kafka: FakeKafka, media: FakeMedia
+) -> None:
     p = pipeline(
         kafka, media, text=[TEXT], images=[IMAGE], image_ratio=0.0, loop=True
     )

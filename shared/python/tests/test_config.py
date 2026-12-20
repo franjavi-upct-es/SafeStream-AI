@@ -12,38 +12,6 @@ from safestream_common.config import (
 )
 
 
-@pytest.fixture(autouse=True)
-def clear_settings_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in (
-        "S3_ENDPOINT_URL",
-        "S3_REGION",
-        "S3_ACCESS_KEY_ID",
-        "S3_SECRET_ACCESS_KEY",
-        "S3_BUCKET_RAW_MEDIA",
-        "S3_FORCE_PATH_STYLE",
-        "SERVICE_NAME",
-        "LOG_LEVEL",
-        "ENVIRONMENT",
-        "OTEL_ENABLED",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "KAFKA_BOOTSTRAP_SERVERS",
-        "KAFKA_CLIENT_ID",
-        "KAFKA_SECURITY_PROTOCOL",
-        "KAFKA_SASL_MECHANISM",
-        "KAFKA_SASL_USERNAME",
-        "KAFKA_SASL_PASSWORD",
-        "TOPIC_RAW",
-        "TOPIC_NLP_RESULTS",
-        "TOPIC_CV_RESULTS",
-        "TOPIC_EMBEDDING_RESULTS",
-        "TOPIC_DECISIONS",
-        "TOPIC_AUDIT",
-        "TOPIC_DLQ",
-        "TOPIC_GROUND_TRUTH",
-    ):
-        monkeypatch.delenv(name, raising=False)
-
-
 def test_object_storage_requires_explicit_credentials() -> None:
     with pytest.raises(ValidationError) as info:
         ObjectStorageSettings()  # type: ignore[call-arg]
@@ -149,3 +117,41 @@ def test_topics_default_to_the_architecture_names() -> None:
 def test_topics_can_be_overridden(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TOPIC_DLQ", "staging.content.dlq")
     assert TopicSettings().dlq == "staging.content.dlq"
+
+
+def test_s3_client_factory_and_uri_parsing() -> None:
+    from safestream_common.s3 import create_s3_client, parse_s3_uri
+
+    client = create_s3_client(
+        ObjectStorageSettings(
+            endpoint_url="http://minio:9000",
+            region="us-east-1",
+            access_key_id="k",  # type: ignore[arg-type]
+            secret_access_key="s",  # type: ignore[arg-type]
+        )
+    )
+    assert client.meta.endpoint_url == "http://minio:9000"
+    assert client.meta.config.s3["addressing_style"] == "path"
+    assert parse_s3_uri("s3://raw-media/2026/01/a.png") == (
+        "raw-media",
+        "2026/01/a.png",
+    )
+    for bad in ("http://x/y", "s3://bucket-only", "s3:///key"):
+        with pytest.raises(ValueError):
+            parse_s3_uri(bad)
+
+
+def test_qdrant_settings_require_url_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from safestream_common.config import QdrantSettings
+
+    with pytest.raises(ValidationError) as info:
+        QdrantSettings()  # type: ignore[call-arg]
+    assert {e["loc"][0] for e in info.value.errors()} == {"url", "api_key"}
+
+    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.setenv("QDRANT_API_KEY", "k3y")
+    settings = QdrantSettings()  # type: ignore[call-arg]
+    assert settings.collection == "moderated_content_embeddings"
+    assert "k3y" not in repr(settings)

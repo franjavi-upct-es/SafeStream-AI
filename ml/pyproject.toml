@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
   "torch>=2.5",         # model runtime (CPU wheels, see the index below)
   "transformers>=4.46", # Hugging Face model and tokenizer classes
+  "sentence-transformers>=6.2,<7", # sentence embeddings (locked stack; embedding-worker)
   "pillow>=11.0,<12",   # image decoding for the CV predictor
   "pydantic>=2.9,<3",   # validated models.yaml
   "pyyaml>=6.0,<7",     # models.yaml parsing

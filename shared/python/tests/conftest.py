@@ -54,7 +54,7 @@ def _clean_safestream_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
     for name in list(os.environ):
         if name.startswith(
-            ("KAFKA_", "TOPIC_", "OTEL_", "SERVICE_")
+            ("KAFKA_", "TOPIC_", "OTEL_", "SERVICE_", "S3_", "QDRANT_")
         ) or name in {
             "LOG_LEVEL",
             "ENVIRONMENT",

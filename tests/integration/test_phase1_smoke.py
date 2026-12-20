@@ -191,7 +191,9 @@ def test_events_are_keyed_and_carry_contract_headers(
         assert headers["schema"] == "content_event"
         assert headers["schema_version"] == event.schema_version
         assert headers["idempotency_key"] == event.idempotency_key
-        assert TRACEPARENT.match(headers["traceparent"]), headers["traceparent"]
+        assert TRACEPARENT.match(headers["traceparent"]), headers[
+            "traceparent"
+        ]
 
 
 def test_stream_mixes_text_and_images(raw_events: list[ContentEvent]) -> None:

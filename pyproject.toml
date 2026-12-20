@@ -18,10 +18,14 @@ package = false
 members = [
   "shared/python",
   "shared/db",
+  "shared/vectors",
   "ml",
   "services/ingestion-producer",
   "services/nlp-worker",
   "services/cv-worker",
+  "services/decision-engine",
+  "services/embedding-worker",
+  "services/api-gateway",
 ]
 
 [dependency-groups]
@@ -37,10 +41,14 @@ dev = [
 testpaths = [
   "shared/python/tests",
   "shared/db/tests",
+  "shared/vectors/tests",
   "ml/tests",
   "services/ingestion-producer/tests",
   "services/nlp-worker/tests",
   "services/cv-worker/tests",
+  "services/decision-engine/tests",
+  "services/embedding-worker/tests",
+  "services/api-gateway/tests",
   "tests/integration",
 ]
 asyncio_mode = "auto"
@@ -49,7 +57,7 @@ addopts = "-ra --strict-markers"
 markers = ["integration: needs the Docker Compose `core` profile running"]
 
 [tool.ruff]
-line-length = 80
+line-length = 79
 target-version = "py312"
 extend-exclude = [
   ".venv",
@@ -77,10 +85,14 @@ ignore = [
 known-first-party = [
   "safestream_common",
   "safestream_db",
+  "safestream_vectors",
   "safestream_ml",
   "ingestion_producer",
   "nlp_worker",
   "cv_worker",
+  "decision_engine",
+  "embedding_worker",
+  "api_gateway",
 ]
 
 [tool.ruff.format]
@@ -95,18 +107,26 @@ ignore_missing_imports = true
 packages = [
   "safestream_common",
   "safestream_db",
+  "safestream_vectors",
   "safestream_ml",
   "ingestion_producer",
   "nlp_worker",
   "cv_worker",
+  "decision_engine",
+  "embedding_worker",
+  "api_gateway",
 ]
 mypy_path = [
   "shared/python",
   "shared/db",
+  "shared/vectors",
   "ml",
   "services/ingestion-producer",
   "services/nlp-worker",
   "services/cv-worker",
+  "services/decision-engine",
+  "services/embedding-worker",
+  "services/api-gateway",
 ]
 
 # transformers' bundled type hints are partial (lazily exported classes and

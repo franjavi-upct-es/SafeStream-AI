@@ -27,15 +27,17 @@ flowchart LR
   C --> F[Decision Engine]
   D --> F
   E --> F
+  E --> H[(Qdrant)]
+  F -.-> |"content.decisions"| E
   F --> G[(PostgreSQL)]
-  F --> H[(Qdrant)]
   F --> I[(Redis Pub/Sub)]
   F --> J[Audit Service]
   I --> K[FastAPI WebSocket Gateway]
   K --> L[React Audit UI]
   G --> M[MLOps Analytics]
   B -.-> |content.ground_truth| M
-  H --> N[Semantic Search API]
+  H --> N[API Gateway: semantic search]
+  N -.-> |query embedding| E
   O[(MinIO / S3)] --> D
   D --> O
 ```
@@ -60,18 +62,25 @@ flowchart LR
   mounted Jigsaw CSV and image directory; uploads images to MinIO before
   publishing `content.raw` and, when the source has labels,
   `content.ground_truth`. Exposes `/healthz`, `/readyz` and `/status`.
-- **api-gateway:** REST ingestion, search, audit, metrics, API-key auth, rate
-  limiting.
+- **api-gateway:** the public API. Phase 3 serves `GET /v1/search` (API keys
+  with scopes; queries embedded by embedding-worker; Qdrant read with the
+  read-only key). Ingestion, decision lookup, audit, metrics and Redis rate
+  limiting follow in Phase 4 (ADR-0016).
 - **nlp-worker:** consumes text events from `content.raw`, scores them with the
   text model in `models.yaml`, stores the result in `model_results` and emits
   `content.nlp.results`. Skips image events.
 - **cv-worker:** consumes image events, reads `media_ref` from the raw-media
   bucket (read-only identity, size and pixel limits), scores it with the image
   model in `models.yaml`, stores and emits `content.cv.results`. Skips text.
-- **embedding-worker:** creates SentenceTransformer embeddings and upserts
-  Qdrant records.
-- **decision-engine:** joins NLP/CV/embedding results by `content_id`, applies
-  policy thresholds, writes `content.decisions`.
+- **embedding-worker:** embeds text events with the SentenceTransformers model
+  in `models.yaml`, reports the nearest already-sanctioned items as `neighbours`
+  on `content.embedding.results`, and upserts the item into Qdrant (the only
+  writer). Follows `content.decisions` to keep each point's verdict current, and
+  serves the internal `POST /v1/embed` for query embedding (ADR-0016).
+- **decision-engine:** joins NLP/CV/embedding results per content revision
+  (state in PostgreSQL), applies `shared/config/policies.yaml` and is the only
+  writer of `content.decisions` and the `decisions` table; items with missing
+  results become `review_required` at the timeout (ADR-0015).
 - **audit-service:** stores human review actions and exposes audit evidence.
 - **websocket-gateway:** subscribes to Redis pub/sub or decision topic and
   pushes live updates.
@@ -82,14 +91,16 @@ Every Python service builds on the shared library `safestream_common`
 contract models, the contract-enforcing Kafka producer, the `ContractConsumer`
 (retries, DLQ, manual commits), the idempotent `InferenceHandler`, and the
 `/healthz`/`/readyz`/`/status` worker shell. Services that touch PostgreSQL use
-`safestream_db` (`shared/db/`); inference code lives in `safestream_ml` (`ml/`).
+`safestream_db` (`shared/db/`), Qdrant `safestream_vectors` (`shared/vectors/`);
+inference code lives in `safestream_ml` (`ml/`).
 
 Models are configuration, not code (ADR-0013): `shared/config/models.yaml` names
 each worker's model (Hugging Face Hub repo pinned to a commit, or a local
 fine-tuned directory), its task (multi- or single-label) and label mapping.
-Defaults: `unitary/toxic-bert` (the six Jigsaw labels) and
-`Falconsai/nsfw_image_detection` (`nsfw`); fine-tuning scripts produce the
-DistilBERT and ViT baselines.
+Defaults: `unitary/toxic-bert` (the six Jigsaw labels),
+`Falconsai/nsfw_image_detection` (`nsfw`) and
+`sentence-transformers/all-MiniLM-L6-v2` (384-d embeddings); fine-tuning scripts
+produce the DistilBERT and ViT baselines.
 
 ## 5. Event Contracts
 
@@ -164,28 +175,44 @@ Reliability rules:
   immediately when undecodable or permanently invalid (e.g. missing media),
   after the retries otherwise. If the DLQ itself is unavailable the consumer
   stops without committing, so nothing is lost.
-- Decision engine waits for required results with a configurable timeout;
-  incomplete events are marked `review_required`.
+- Decision engine waits for the required results with a configurable timeout;
+  incomplete events are marked `review_required`. Late results never revise a
+  verdict; `decisions` is unique per `idempotency_key`, so redeliveries
+  republish the stored verdict (ADR-0015).
 - Breaking schema changes bump `schema_version`; consumers accept the previous
   major version for one release (ADR-0011).
 
 ## 6. Decision Policy
 
-Configurable policy bands:
+The policy is configuration: `shared/config/policies.yaml`, read from
+`ENGINE_POLICY_PATH` (ADR-0015).
 
-- `score < 0.35`: allow.
-- `0.35 ≤ score < 0.75`: human review.
-- `score ≥ 0.75`: block/quarantine.
-- Semantic similarity above threshold overrides to `review_required` or `block`
-  depending on category severity.
-- Every decision stores model versions, thresholds, scores, and policy version.
+- Required workers per content type: text needs `nlp` and `embedding`, images
+  need `cv`; missing results after `result_timeout_ms` (5 s) give
+  `review_required` with reason `incomplete_results`.
+- Default bands, inclusive at the threshold: `score < 0.35` allow;
+  `0.35 ≤ score < 0.75` human review; `score ≥ 0.75` block/quarantine. Severe
+  categories have lower thresholds (`threat`, `severe_toxic`: 0.25/0.60;
+  `identity_hate`: 0.30/0.70).
+- Scores are merged per category across workers (highest wins); the most severe
+  band over all categories decides.
+- Semantic override: a neighbour at similarity ≥ 0.92 that was already blocked
+  in a severe category raises the verdict to `block`; any other sanctioned
+  neighbour raises it to `review_required`. It never lowers one.
+- Every decision stores model versions, thresholds, all scores, the semantic
+  match and the policy version, and can be recomputed from stored rows.
+- `policy_versions` keeps each version with the SHA-256 of its content; the
+  engine refuses to start if a version is reused with different content.
 
 ## 7. Storage Model
 
 **PostgreSQL tables:** `content_events`, `model_results`, `decisions`,
 `audit_reviews`, `api_clients`, `model_versions`, `policy_versions`. Each table
 is created by a versioned Alembic migration when its first writer lands; today
-`model_results` exists (Phase 2):
+`model_results` (Phase 2) and `policy_versions`, `decisions`,
+`pending_decisions` (Phase 3) exist.
+
+`model_results`:
 
 | Column                                             | Notes                                                         |
 | -------------------------------------------------- | ------------------------------------------------------------- |
@@ -195,12 +222,27 @@ is created by a versioned Alembic migration when its first writer lands; today
 | `scores` / `neighbours`                            | JSONB; exactly one is set, by worker type (check constraint)  |
 | `latency_ms`, `source_occurred_at`, `produced_at`  | inference and end-to-end latency                              |
 
-Access: the `db-migrate` job owns the schema; services connect as a
-least-privilege application role with `SELECT`/`INSERT` only, so stored results
-are immutable.
+`decisions` (one row per `idempotency_key`): `event_id` (the published event),
+`content_id`, `decision`, `reason` (`threshold`, `semantic_override`,
+`incomplete_results`), `category`, `score`, `scores`, `semantic_match`,
+`thresholds`, `policy_version` (foreign key to `policy_versions`),
+`model_versions`, `missing_workers`, `decided_at`.
 
-**Qdrant collection:** `moderated_content_embeddings` with payload:
-`content_id`, `category`, `decision`, `created_at`, `source`, `policy_version`.
+`policy_versions`: `version` (PK), `content_sha256`, `policy` (JSONB),
+`registered_at`. `pending_decisions`: revisions waiting for results, with a
+deadline; the timeout sweeper claims expired rows with `FOR UPDATE SKIP LOCKED`.
+
+Access: the `db-migrate` job owns the schema; services connect as a
+least-privilege application role with `SELECT`/`INSERT` only, so stored results,
+decisions and policies are immutable. The one exception is `pending_decisions`
+(work in progress), which it may also update and delete.
+
+**Qdrant collection:** `moderated_content_embeddings` (cosine, one point per
+`content_id`) with payload: `content_id`, `idempotency_key`, `category`,
+`decision` (`pending` until decided), `created_at`, `source`, `content_type`,
+`policy_version`, `model_version`. The text itself is never stored there.
+embedding-worker holds the read-write key; readers use Qdrant's read-only key.
+Every query filters on `model_version`.
 
 **MinIO buckets:** `raw-media`, `quarantine`, `exports`.
 
@@ -211,7 +253,9 @@ are immutable.
 - `POST /v1/moderate` — synchronous moderation for B2B clients.
 - `POST /v1/ingest` — asynchronous ingestion.
 - `GET /v1/decisions/{content_id}` — decision lookup.
-- `GET /v1/search?q=` — semantic search via Qdrant.
+- `GET /v1/search?q=&limit=&decision=&source=&min_similarity=` — semantic search
+  via Qdrant (scope `read`); returns content ids, similarity, verdict, category,
+  source and policy version, never the content (Phase 3).
 - `GET /v1/metrics/summary` — MLOps summary.
 - `WS /ws/stream` — live decision stream; use `wss://` in production and
   `VITE_WS_URL` in the UI.
@@ -220,7 +264,11 @@ are immutable.
 
 Security:
 
-- API keys with scopes: `ingest`, `read`, `audit`, `admin`.
+- API keys with scopes: `ingest`, `read`, `audit`, `admin`, sent as `X-API-Key`.
+  Phase 3 configures them as `client:scopes:sha256(key)` entries in
+  `GATEWAY_API_KEYS` (`make api-key`); Phase 4 moves them to `api_clients`.
+- Internal endpoints (embedding-worker `POST /v1/embed`) require a bearer token
+  and are not exposed through the gateway.
 - Auditor RBAC: `viewer`, `auditor`, `supervisor`, `admin`.
 - Redis-backed rate limiting.
 - Secrets via environment variables or Docker secrets; never committed.
@@ -248,12 +296,12 @@ Profiles: `core`, `ml`, `observability`, `dev`. `.env.example` sets
 `COMPOSE_PROFILES=core,ml`, so a plain `docker compose up` starts the core stack
 and the inference workers.
 
-| Profile         | Services                                                                                                              | Status    |
-| --------------- | --------------------------------------------------------------------------------------------------------------------- | --------- |
-| `core`          | `redpanda`, `redpanda-init`, `postgres`, `db-migrate`, `qdrant`, `redis`, `minio`, `minio-init`, `ingestion-producer` | Phase 1–2 |
-| `dev`           | everything in `core` plus `redpanda-console`                                                                          | Phase 1   |
-| `ml`            | `nlp-worker`, `cv-worker` (`embedding-worker` in Phase 3); needs `core`                                               | Phase 2   |
-| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`                                                  | Phase 5   |
+| Profile         | Services                                                                                                                                                | Status    |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `core`          | `redpanda`, `redpanda-init`, `postgres`, `db-migrate`, `qdrant`, `redis`, `minio`, `minio-init`, `ingestion-producer`, `decision-engine`, `api-gateway` | Phase 1–3 |
+| `dev`           | everything in `core` plus `redpanda-console`                                                                                                            | Phase 1   |
+| `ml`            | `nlp-worker`, `cv-worker`, `embedding-worker`; needs `core`                                                                                             | Phase 2–3 |
+| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`                                                                                    | Phase 5   |
 
 Target services: `redpanda`, `postgres`, `qdrant`, `redis`, `minio`,
 `api-gateway`, `ingestion-producer`, `nlp-worker`, `cv-worker`,
@@ -279,7 +327,8 @@ Configuration rules:
   advertised hosts) comes from `.env`, with no fallbacks in the compose file. A
   missing variable stops Compose with an explicit error.
 - Published ports bind to `HOST_BIND_ADDRESS` (loopback by default).
-- Qdrant requires an API key and Redis a password, even locally.
+- Qdrant requires an API key and Redis a password, even locally. Qdrant also has
+  a read-only key (`QDRANT_READ_ONLY_API_KEY`) for readers.
 - Redpanda exposes an internal listener (`redpanda:9092`) for containers and an
   external one (`REDPANDA_EXTERNAL_ADVERTISED_HOST:REDPANDA_KAFKA_HOST_PORT`)
   for tools and tests on the host.
@@ -323,3 +372,9 @@ Full records live in [`docs/adr/`](docs/adr/README.md).
 - **ADR-0014 (proposed):** At-least-once consumers, Postgres-backed idempotency,
   immutable results.
   ([ADR-0014](docs/adr/0014-consumer-semantics-and-result-persistence.md))
+- **ADR-0015 (proposed):** The decision engine joins results in PostgreSQL and
+  applies a versioned, hash-checked policy:
+  ([ADR-0015](docs/adr/0015-decision-join-and-policy.md))
+- **ADR-0016 (proposed):** Embeddings in Qdrant with a single writer; semantic
+  search through an early api-gateway.
+  ([ADR-0016](docs/adr/0016-embeddings-and-semantic-search.md))

@@ -1,0 +1,29 @@
+# services/api-gateway/pyproject.toml
+# api-gateway: the public HTTP API. Phase 3 serves semantic search; ingestion,
+# decision lookup, Redis rate limiting and WebSockets follow in Phase 4.
+
+[project]
+name = "safestream-api-gateway"
+version = "0.1.0"
+description = "SafeStream AI API gateway"
+requires-python = ">=3.12"
+dependencies = [
+  "safestream-common",    # settings, logging, tracing, health router, contracts
+  "safestream-vectors",   # read-only Qdrant search
+  "httpx>=0.27,<1",       # async client for embedding-worker's /v1/embed
+  "uvicorn>=0.32,<1",     # ASGI server
+]
+
+[project.scripts]
+api-gateway = "api_gateway.__main__:main"
+
+[tool.uv.sources]
+safestream-common = { workspace = true }
+safestream-vectors = { workspace = true }
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["api_gateway"]

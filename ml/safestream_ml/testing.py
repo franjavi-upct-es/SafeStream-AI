@@ -2,17 +2,18 @@
 """Tiny, randomly initialised models for tests and CI. Never for real traffic.
 
 They have the same shapes and label sets as the production models (six
-Jigsaw labels; normal/nsfw), build in about a second without network access,
-and weigh a few hundred kilobytes, so the whole pipeline can be exercised
-without downloading gigabytes.
+Jigsaw labels; normal/nsfw; a pooled, normalised sentence embedder), build in
+about a second without network access, and weigh a few hundred kilobytes, so
+the whole pipeline can be exercised without downloading gigabytes.
 
     python -m safestream_ml.testing data/models --container-root /models
 
-writes `tiny-nlp/`, `tiny-cv/` and a `models.yaml` that points at them via
+writes `tiny-nlp/`, `tiny-cv/`, `tiny-embedding/` and a `models.yaml` that points at them via
 `file://<container-root>/...`.
 """
 
 import argparse
+import tempfile
 from pathlib import Path
 
 import torch
@@ -20,6 +21,7 @@ import yaml
 from transformers import (
     BertConfig,
     BertForSequenceClassification,
+    BertModel,
     BertTokenizerFast,
     ViTConfig,
     ViTForImageClassification,
@@ -73,9 +75,10 @@ _WORDS = [
 ]
 
 
-def build_tiny_text_model(out_dir: Path, *, seed: int = 0) -> Path:
-    torch.manual_seed(seed)
-    out_dir.mkdir(parents=True, exist_ok=True)
+TINY_EMBEDDING_DIMENSION = 32
+
+
+def _write_vocab(out_dir: Path) -> Path:
     vocab = [
         "[PAD]",
         "[UNK]",
@@ -88,11 +91,18 @@ def build_tiny_text_model(out_dir: Path, *, seed: int = 0) -> Path:
     ]
     vocab_file = out_dir / "vocab.txt"
     vocab_file.write_text("\n".join(vocab) + "\n", encoding="utf-8")
+    return vocab_file
+
+
+def build_tiny_text_model(out_dir: Path, *, seed: int = 0) -> Path:
+    torch.manual_seed(seed)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vocab_file = _write_vocab(out_dir)
     tokenizer = BertTokenizerFast(
         vocab_file=str(vocab_file), do_lower_case=True
     )
     config = BertConfig(
-        vocab_size=len(vocab),
+        vocab_size=tokenizer.vocab_size,
         hidden_size=32,
         num_hidden_layers=1,
         num_attention_heads=2,
@@ -126,15 +136,60 @@ def build_tiny_image_model(out_dir: Path, *, seed: int = 0) -> Path:
         label2id={label: i for i, label in enumerate(labels)},
     )
     ViTForImageClassification(config).save_pretrained(out_dir)
-    ViTImageProcessor(size={"height": 32, "width": 32}).save_pretrained(out_dir)
+    ViTImageProcessor(size={"height": 32, "width": 32}).save_pretrained(
+        out_dir
+    )
+    make_world_readable(out_dir)
+    return out_dir
+
+
+def build_tiny_embedding_model(out_dir: Path, *, seed: int = 0) -> Path:
+    """BERT encoder + mean pooling + L2 normalisation, saved as a
+    SentenceTransformers model (same module layout as all-MiniLM-L6-v2)."""
+    from sentence_transformers import SentenceTransformer
+    from sentence_transformers.sentence_transformer.modules import (
+        Normalize,
+        Pooling,
+        Transformer,
+    )
+
+    torch.manual_seed(seed)
+    scratch = tempfile.TemporaryDirectory(prefix="tiny-encoder-")
+    encoder_dir = Path(scratch.name)
+    vocab_file = _write_vocab(encoder_dir)
+    tokenizer = BertTokenizerFast(
+        vocab_file=str(vocab_file), do_lower_case=True
+    )
+    config = BertConfig(
+        vocab_size=tokenizer.vocab_size,
+        hidden_size=TINY_EMBEDDING_DIMENSION,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=37,
+        max_position_embeddings=128,
+    )
+    BertModel(config).save_pretrained(encoder_dir)
+    tokenizer.save_pretrained(encoder_dir)
+    model = SentenceTransformer(
+        modules=[
+            Transformer(str(encoder_dir), max_seq_length=64),
+            Pooling(TINY_EMBEDDING_DIMENSION, pooling_mode="mean"),
+            Normalize(),
+        ],
+        device="cpu",
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model.save(str(out_dir))
+    scratch.cleanup()
     make_world_readable(out_dir)
     return out_dir
 
 
 def write_tiny_models(root: Path, container_root: str | None = None) -> Path:
-    """Build both models and a models.yaml; returns the YAML path."""
+    """Build every tiny model and a models.yaml; returns the YAML path."""
     build_tiny_text_model(root / "tiny-nlp")
     build_tiny_image_model(root / "tiny-cv")
+    build_tiny_embedding_model(root / "tiny-embedding")
     base = (container_root or str(root.resolve())).rstrip("/")
     config = {
         "nlp": {
@@ -150,6 +205,14 @@ def write_tiny_models(root: Path, container_root: str | None = None) -> Path:
             "version": "tiny-0",
             "task": "single_label",
             "ignore_labels": ["normal"],
+        },
+        "embedding": {
+            "name": "tiny-embedding",
+            "uri": f"file://{base}/tiny-embedding",
+            "version": "tiny-0",
+            "task": "embedding",
+            "max_length": 64,
+            "dimension": TINY_EMBEDDING_DIMENSION,
         },
     }
     path = root / "models.yaml"

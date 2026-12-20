@@ -83,7 +83,8 @@ def test_check_detects_a_fixture_in_the_wrong_folder(tmp_path: Path) -> None:
         "valid/empty_text.json: JSON Schema disagrees" in p for p in problems
     )
     assert any(
-        "valid/empty_text.json: Pydantic model disagrees" in p for p in problems
+        "valid/empty_text.json: Pydantic model disagrees" in p
+        for p in problems
     )
 
 

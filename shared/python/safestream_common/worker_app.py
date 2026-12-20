@@ -21,9 +21,16 @@ If preparation or the loop crashes, readiness fails and, with
 import asyncio
 import os
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from aiokafka.errors import KafkaError
@@ -75,9 +82,65 @@ class WorkerRuntime:
     prepare: Callable[[], Awaitable[None]]
     close: Callable[[], Awaitable[None]]
     status: Callable[[], dict[str, Any]]
+    # More consumers (own groups/topics), each with a `consumer_<name>` check.
+    extra_consumers: Mapping[str, ContractConsumer[Any]] = field(
+        default_factory=dict
+    )
+    # Long-running loops started after `prepare` (e.g. a timeout sweeper).
+    background: Sequence[
+        Callable[[asyncio.Event], Coroutine[Any, Any, None]]
+    ] = ()
 
 
 Setup = Callable[[Tracer], Awaitable[WorkerRuntime]]
+ExtraConsumers = Callable[
+    [ContractProducer], Awaitable[Mapping[str, ContractConsumer[Any]]]
+]
+
+
+async def start_consumer(
+    backend: ConsumerBackend,
+    *,
+    model: Any,
+    handler: Any,
+    producer: ContractProducer,
+    topics: TopicSettings,
+    service_name: str,
+    settings: ConsumerSettings,
+    tracer: Tracer,
+) -> ContractConsumer[Any]:
+    """A `ContractConsumer` configured from `settings`, started with retries.
+
+    `model` is one contract or a topic -> contract mapping; dead letters go to
+    `topics.dlq` through `producer` (rule 6).
+    """
+    consumer: ContractConsumer[Any] = ContractConsumer(
+        backend,
+        model=model,
+        handler=handler,
+        dlq_producer=producer,
+        dlq_topic=topics.dlq,
+        service=service_name,
+        group_id=settings.group_id,
+        retry_policy=RetryPolicy(
+            attempts=settings.retry_attempts,
+            base_delay_s=settings.retry_base_delay_s,
+            max_delay_s=max(
+                settings.retry_max_delay_s, settings.retry_base_delay_s
+            ),
+        ),
+        poll_timeout_ms=settings.poll_timeout_ms,
+        max_records=settings.max_poll_records,
+        stall_after_s=settings.stall_after_s,
+        tracer=tracer,
+    )
+    await retry_async(
+        "kafka consumer connect",
+        consumer.start,
+        policy=CONNECT_POLICY,
+        retry_on=(KafkaError, OSError),
+    )
+    return consumer
 
 
 def create_worker_app(
@@ -103,6 +166,12 @@ def create_worker_app(
 
         checks.update(runtime.checks)
         checks["consumer"] = consumer_ready
+        for name, extra in runtime.extra_consumers.items():
+
+            async def extra_ready(c: ContractConsumer[Any] = extra) -> bool:
+                return c.ready()
+
+            checks[f"consumer_{name}"] = extra_ready
 
         stop = asyncio.Event()
 
@@ -111,7 +180,13 @@ def create_worker_app(
             await runtime.prepare()
             state["phase"] = "consuming"
             _log.info("worker_consuming")
-            await runtime.consumer.run(stop)
+            # One failing loop cancels the others and crashes the worker.
+            async with asyncio.TaskGroup() as group:
+                group.create_task(runtime.consumer.run(stop))
+                for extra in runtime.extra_consumers.values():
+                    group.create_task(extra.run(stop))
+                for loop in runtime.background:
+                    group.create_task(loop(stop))
             state["phase"] = "stopped"
 
         task = asyncio.create_task(main(), name=f"{service.service_name}-main")
@@ -134,6 +209,10 @@ def create_worker_app(
             yield
         finally:
             stop.set()
+            if state["phase"] == "preparing":
+                # `prepare` (a model download, say) does not watch `stop`;
+                # nothing was consumed yet, so there is nothing to drain.
+                task.cancel()
             try:
                 await asyncio.wait_for(task, timeout=shutdown_timeout_s)
             except (TimeoutError, asyncio.CancelledError):
@@ -159,9 +238,14 @@ def create_worker_app(
         runtime: WorkerRuntime | None = getattr(app.state, "runtime", None)
         if runtime is None:
             return {"phase": state["phase"]}
+        extras = {
+            f"consumer_{name}": c.stats.as_dict()
+            for name, c in runtime.extra_consumers.items()
+        }
         return {
             **state,
             "consumer": runtime.consumer.stats.as_dict(),
+            **extras,
             **runtime.status(),
         }
 
@@ -185,12 +269,16 @@ async def inference_runtime(
     on_close: Callable[[], Awaitable[None]],
     producer_backend: ProducerBackend | None = None,
     consumer_backend: ConsumerBackend | None = None,
+    extra_consumers: ExtraConsumers | None = None,
 ) -> WorkerRuntime:
     """Wire an inference worker: content.raw -> model -> results topic.
 
     `load()` runs during `prepare` (it may download weights) and returns the
     predict coroutine; until then the `model` readiness check fails and no
     message is consumed. One idempotent producer serves results and the DLQ.
+    `extra_consumers(producer)` may start more consumers (e.g. the
+    embedding worker following `content.decisions`); they share that
+    producer for their DLQ and are stopped on close.
     """
     producer = ContractProducer(
         producer_backend or create_kafka_producer(kafka), tracer=tracer
@@ -217,34 +305,18 @@ async def inference_runtime(
         results_topic=results_topic,
         tracer=tracer,
     )
-    consumer = ContractConsumer(
+    consumer = await start_consumer(
         consumer_backend
         or create_kafka_consumer(kafka, consumer_settings, [topics.raw]),
         model=ContentEvent,
         handler=handler,
-        dlq_producer=producer,
-        dlq_topic=topics.dlq,
-        service=service_name,
-        group_id=consumer_settings.group_id,
-        retry_policy=RetryPolicy(
-            attempts=consumer_settings.retry_attempts,
-            base_delay_s=consumer_settings.retry_base_delay_s,
-            max_delay_s=max(
-                consumer_settings.retry_max_delay_s,
-                consumer_settings.retry_base_delay_s,
-            ),
-        ),
-        poll_timeout_ms=consumer_settings.poll_timeout_ms,
-        max_records=consumer_settings.max_poll_records,
-        stall_after_s=consumer_settings.stall_after_s,
+        producer=producer,
+        topics=topics,
+        service_name=service_name,
+        settings=consumer_settings,
         tracer=tracer,
     )
-    await retry_async(
-        "kafka consumer connect",
-        consumer.start,
-        policy=CONNECT_POLICY,
-        retry_on=(KafkaError, OSError),
-    )
+    extras = dict(await extra_consumers(producer)) if extra_consumers else {}
 
     async def prepare() -> None:
         _log.info("model_loading", model=model.name, version=model.version)
@@ -259,6 +331,8 @@ async def inference_runtime(
 
     async def close() -> None:
         await consumer.stop()
+        for extra in extras.values():
+            await extra.stop()
         await producer.stop()
         await on_close()
 
@@ -276,4 +350,5 @@ async def inference_runtime(
             "model": model.model_dump(),
             "inference": handler.stats.as_dict(),
         },
+        extra_consumers=extras,
     )

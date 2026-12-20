@@ -226,7 +226,9 @@ def test_malformed_messages_are_dead_lettered_by_both_workers() -> None:
         producer = AIOKafkaProducer(bootstrap_servers=kafka())
         await producer.start()
         try:
-            await producer.send_and_wait(TOPICS.raw, value=marker, key=b"probe")
+            await producer.send_and_wait(
+                TOPICS.raw, value=marker, key=b"probe"
+            )
         finally:
             await producer.stop()
 

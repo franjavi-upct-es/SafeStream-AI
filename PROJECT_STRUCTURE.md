@@ -12,26 +12,29 @@ safestream-ai/
 ├── ARCHITECTURE.md                 ✅
 ├── PROJECT_STRUCTURE.md            ✅
 ├── ROADMAP.md                      ✅
-├── docker-compose.yml              ✅  profiles: core, dev (ml, observability later)
+├── docker-compose.yml              ✅  profiles: core, dev, ml (observability later)
 ├── docker-compose.observability.yml
 ├── .env.example                    ✅  every Compose variable, documented
 ├── .dockerignore                   ✅
-├── Makefile                        ✅  sync, lint, test, up, smoke, ...
+├── Makefile                        ✅  sync, lint, test, up, smoke, api-key, ...
 ├── pyproject.toml                  ✅  uv workspace root + tool config
 ├── uv.lock                         ✅
 ├── .github/workflows/ci.yml        ✅  contracts, python, compose, integration
 ├── data/                               gitignored; datasets (/datasets) and models (/models)
 ├── services/
-│   ├── api-gateway/
-│   │   ├── api_gateway/
-│   │   │   ├── main.py
-│   │   │   ├── routers/
-│   │   │   ├── auth/
-│   │   │   ├── rate_limit/
-│   │   │   └── schemas/
-│   │   ├── pyproject.toml
-│   │   ├── Dockerfile
-│   │   └── tests/
+│   ├── api-gateway/                          ✅  Phase 3: search; Phase 4: the rest
+│   │   ├── api_gateway/                      ✅
+│   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
+│   │   │   ├── app.py                        ✅  probes, /status, GET /v1/search
+│   │   │   ├── auth.py                       ✅  scoped API keys (sha256 entries)
+│   │   │   ├── keys.py                       ✅  `make api-key` generator
+│   │   │   ├── config.py                     ✅  GATEWAY_* / EMBEDDING_* settings
+│   │   │   ├── embedding_client.py           ✅  embedding-worker POST /v1/embed
+│   │   │   ├── routers/                          Phase 4
+│   │   │   └── rate_limit/                       Phase 4 (Redis)
+│   │   ├── pyproject.toml                    ✅
+│   │   ├── Dockerfile                        ✅
+│   │   └── tests/                            ✅
 │   ├── ingestion-producer/                   ✅
 │   │   ├── ingestion_producer/               ✅
 │   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
@@ -62,22 +65,26 @@ safestream-ai/
 │   │   ├── pyproject.toml                    ✅
 │   │   ├── Dockerfile                        ✅
 │   │   └── tests/                            ✅
-│   ├── embedding-worker/
-│   │   ├── embedding_worker/
-│   │   │   ├── consumer.py
-│   │   │   ├── embedder.py
-│   │   │   └── qdrant_client.py
-│   │   ├── pyproject.toml
-│   │   ├── Dockerfile
-│   │   └── tests/
-│   ├── decision-engine/
-│   │   ├── decision_engine/
-│   │   │   ├── consumer.py
-│   │   │   ├── policy.py
-│   │   │   └── aggregator.py
-│   │   ├── pyproject.toml
-│   │   ├── Dockerfile
-│   │   └── tests/
+│   ├── embedding-worker/                     ✅
+│   │   ├── embedding_worker/                 ✅
+│   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
+│   │   │   ├── app.py                        ✅  runtime, decisions follower, POST /v1/embed
+│   │   │   ├── config.py                     ✅  WORKER_* settings
+│   │   │   └── model.py                      ✅  embed -> neighbours -> Qdrant upsert
+│   │   ├── pyproject.toml                    ✅
+│   │   ├── Dockerfile                        ✅
+│   │   └── tests/                            ✅
+│   ├── decision-engine/                      ✅
+│   │   ├── decision_engine/                  ✅
+│   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
+│   │   │   ├── app.py                        ✅  wiring: policy registration, consumer, sweeper
+│   │   │   ├── config.py                     ✅  ENGINE_* settings
+│   │   │   ├── engine.py                     ✅  join, decide, timeout sweeper, reproduce()
+│   │   │   ├── policy.py                     ✅  policies.yaml model + pure decide()
+│   │   │   └── testing.py                    ✅  in-memory stores for unit tests
+│   │   ├── pyproject.toml                    ✅
+│   │   ├── Dockerfile                        ✅
+│   │   └── tests/                            ✅
 │   ├── audit-service/
 │   │   ├── audit_service/
 │   │   │   ├── main.py
@@ -103,7 +110,7 @@ safestream-ai/
 │   │   │   ├── nlp_predictor.py              ✅  TextClassifier
 │   │   │   ├── cv_predictor.py               ✅  ImageClassifier, safe decoding
 │   │   │   ├── labels.py                     ✅  logits -> category scores
-│   │   │   └── embedding_predictor.py
+│   │   │   └── embedding_predictor.py        ✅  TextEmbedder (SentenceTransformers)
 │   │   ├── training/
 │   │   │   ├── nlp_finetune.py               ✅  Jigsaw CSV -> multi-label model
 │   │   │   ├── cv_finetune.py                ✅  image folders -> single-label model
@@ -147,6 +154,7 @@ safestream-ai/
 │       ├── init-topics.sh                    ✅  topics + auto-create off (redpanda-init)
 │       ├── init-buckets.sh                   ✅  buckets + producer identity (minio-init)
 │       ├── healthcheck.sh                    ✅  host-side stack health summary
+│       ├── check-image-sources.sh            ✅  images contain the checked-out code
 │       └── seed-db.sh
 ├── shared/
 │   ├── schemas/                              ✅  contract source of truth (ADR-0011)
@@ -162,6 +170,7 @@ safestream-ai/
 │   │   ├── safestream_db/
 │   │   │   ├── tables.py                     ✅  SQLAlchemy Core tables
 │   │   │   ├── results.py                    ✅  model_results repository
+│   │   │   ├── decisions.py                  ✅  decisions, pending joins, policy registry
 │   │   │   ├── roles.py                      ✅  least-privilege app role
 │   │   │   ├── settings.py                   ✅  POSTGRES_* settings
 │   │   │   ├── cli.py                        ✅  safestream-db migrate|current|check
@@ -169,16 +178,21 @@ safestream-ai/
 │   │   ├── tests/                            ✅
 │   │   ├── Dockerfile                        ✅  db-migrate image
 │   │   └── pyproject.toml                    ✅
+│   ├── vectors/                              ✅  safestream-vectors package
+│   │   ├── safestream_vectors/
+│   │   │   └── store.py                      ✅  Qdrant collection: upsert, neighbours, search
+│   │   ├── tests/                            ✅
+│   │   └── pyproject.toml                    ✅
 │   ├── python/                               ✅  safestream-common package
 │   │   ├── safestream_common/
-│   │   │   ├── config.py                     ✅  service / Kafka / S3 / topic settings
+│   │   │   ├── config.py                     ✅  service / Kafka / S3 / Qdrant / topic settings
 │   │   │   ├── logging.py                    ✅  JSON logs + trace ids
 │   │   │   ├── tracing.py                    ✅  OTel provider + Kafka propagation
 │   │   │   ├── schemas.py                    ✅  contract models + validation + `check`
 │   │   │   ├── kafka.py                      ✅  ContractProducer + topic readiness
 │   │   │   ├── consumer.py                   ✅  ContractConsumer: retries, DLQ, commits
 │   │   │   ├── inference.py                  ✅  idempotent InferenceHandler
-│   │   │   ├── worker_app.py                 ✅  worker HTTP shell + inference runtime
+│   │   │   ├── worker_app.py                 ✅  worker HTTP shell, extra consumers, background loops
 │   │   │   ├── s3.py                         ✅  S3 client factory ([s3] extra)
 │   │   │   ├── retry.py                      ✅  exponential backoff with jitter
 │   │   │   ├── testing.py                    ✅  in-memory Kafka/repository fakes
@@ -186,18 +200,20 @@ safestream-ai/
 │   │   ├── tests/                            ✅
 │   │   └── pyproject.toml                    ✅
 │   └── config/
-│       ├── policies.yaml
+│       ├── policies.yaml                     ✅  versioned moderation policy (ADR-0015)
 │       └── models.yaml                       ✅  models served by the workers (ADR-0013)
 ├── tests/
 │   ├── unit/
 │   ├── integration/                          ✅
 │   │   ├── test_phase1_smoke.py              ✅  Phase 1 exit criteria
 │   │   ├── test_phase2_workers.py            ✅  Phase 2 exit criteria
+│   │   ├── test_phase3_decisions.py          ✅  Phase 3 exit criteria
+│   │   ├── stack.py                          ✅  shared helpers (env, Kafka, Postgres)
 │   │   ├── test_db_results.py                ✅  migrations, repository, privileges
 │   │   └── make_jigsaw_csv.py                ✅  generated Jigsaw-format CSV
 │   ├── e2e/
 │   └── load/                                 ✅
-│       └── latency_report.py                 ✅  p50/p95/p99 from model_results
+│       └── latency_report.py                 ✅  p50/p95/p99 per worker and event-to-decision
 └── docs/
     ├── adr/                                  ✅  architecture decision records
     ├── runbooks/
@@ -212,13 +228,17 @@ safestream-ai/
   (`services/nlp-worker/nlp_worker/`). All workspace members share one virtual
   environment, so generic names such as `app` would collide.
 - A new workspace member is added to the root `pyproject.toml` (`members`,
-  `testpaths`, mypy `packages`). A service Dockerfile copies the
-  `pyproject.toml` of its own package and of its workspace dependencies only;
-  `uv sync --frozen --package <name>` needs nothing else.
+  `testpaths`, ruff `known-first-party`, mypy `packages` and `mypy_path`) and,
+  if it ships an image, to `infra/scripts/check-image-sources.sh`. A service
+  Dockerfile copies the `pyproject.toml` of its own package and of its workspace
+  dependencies only; `uv sync --frozen --package <name>` needs nothing else.
 - Service `tests/` directories are not packages (no `__init__.py`); test module
   names must be unique across the workspace. Reusable fakes live in
   `safestream_common.testing` and `safestream_ml.testing`; service-specific ones
-  in a service-prefixed module (e.g. `producer_fakes.py`).
+  in a service-prefixed module (e.g. `producer_fakes.py`) or the service's own
+  `testing.py` (`decision_engine.testing`).
+- The moderation policy is configuration (`shared/config/policies.yaml`,
+  ADR-0015); changing it requires a new `version`.
 - Models are configuration (`shared/config/models.yaml`, ADR-0013). Hub models
   are pinned to a commit; local models live under `data/models/`, must be
   world-readable (the training scripts ensure it) and are mounted at `/models`.

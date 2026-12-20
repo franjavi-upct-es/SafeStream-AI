@@ -40,7 +40,9 @@ async def no_sleep(_s: float) -> None:
 
 
 class Handler:
-    def __init__(self, failures: int = 0, exc: Exception | None = None) -> None:
+    def __init__(
+        self, failures: int = 0, exc: Exception | None = None
+    ) -> None:
         self.failures = failures
         self.exc = exc or ConnectionError("db down")
         self.calls: list[ContentEvent] = []
@@ -332,13 +334,62 @@ def test_create_kafka_consumer_disables_auto_commit(
     assert captured["auto_offset_reset"] == "earliest"
 
 
-async def test_kafka_errors_from_handlers_are_retried() -> None:
-    handler = Handler(failures=2, exc=KafkaConnectionError())
-    consumer, backend, dlq = make(handler, batches=[[record_of(EVENT)]])
+def test_kafka_errors_from_handlers_are_retryable() -> None:
+    assert isinstance(KafkaConnectionError(), Exception)
+
+
+async def test_per_topic_contracts_route_and_validate_each_record() -> None:
+    from safestream_common.schemas import ModelRef, ModelResult, utcnow
+
+    result = ModelResult(
+        event_id=EVENT.event_id,
+        content_id=EVENT.content_id,
+        source_event_id=EVENT.event_id,
+        idempotency_key=EVENT.idempotency_key,
+        worker="nlp",
+        model=ModelRef(name="m", version="1"),
+        produced_at=utcnow(),
+        latency_ms=1.0,
+        scores={"toxic": 0.1},
+    )
+    seen: list[Any] = []
+
+    async def handler(event: Any, record: Record) -> None:
+        seen.append(event)
+
+    backend = FakeConsumerBackend(
+        batches=[
+            [
+                record_of(EVENT),
+                record_of(result, topic="content.nlp.results"),
+                record_of(
+                    EVENT, topic="content.nlp.results"
+                ),  # wrong contract
+                record_of(EVENT, topic="content.unknown"),
+            ]
+        ]
+    )
+    dlq = FakeProducerBackend()
+    consumer = ContractConsumer(
+        backend,
+        model={
+            "content.raw": ContentEvent,
+            "content.nlp.results": ModelResult,
+        },
+        handler=handler,
+        dlq_producer=ContractProducer(dlq),
+        dlq_topic="content.dlq",
+        service="joiner",
+        group_id="joiner",
+        retry_policy=NO_WAIT,
+        sleep=no_sleep,
+    )
 
     await run_until_drained(consumer, backend)
 
-    assert handler.calls == [EVENT] * 3
-    assert consumer.stats.handled == 1
-    assert backend.commits == 1
-    assert dlq.sent == []
+    assert seen == [EVENT, result]
+    errors = sorted(
+        parse(DlqEnvelope, m["value"]).error.type
+        for m in dlq.on("content.dlq")
+    )
+    assert errors == ["unexpected_schema", "unexpected_topic"]

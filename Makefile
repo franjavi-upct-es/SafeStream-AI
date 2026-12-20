@@ -31,7 +31,7 @@ format: ## Apply ruff fixes and formatting
 	$(UV) run ruff format .
 
 .PHONY: typecheck
-typecheck: ## mypy (strict) over the shared library
+typecheck: ## mypy (strict) over every workspace package
 	$(UV) run mypy
 
 .PHONY: schemas-check
@@ -60,6 +60,10 @@ compose-config: env-check ## Validate docker-compose.yml against .env
 build: env-check ## Build the images Compose needs
 	docker compose build
 
+.PHONY: image-check
+image-check: env-check ## Verify built images contain the checked-out code
+	set -a && . ./.env && set +a && infra/scripts/check-image-sources.sh
+
 .PHONY: up
 up: env-check ## Start COMPOSE_PROFILES (core by default) and wait until healthy
 	docker compose up --detach --build --wait --wait-timeout 300
@@ -82,5 +86,20 @@ logs: ## Follow logs of all running services
 	docker compose logs --follow --tail 100
 
 .PHONY: smoke
-smoke: env-check ## Integration smoke test against the running stack
+smoke: env-check ## Integration tests against the running stack
 	set -a && . ./.env && set +a && $(UV) run pytest -m integration tests/integration
+
+.PHONY: latency
+latency: env-check ## p50/p95/p99 latency report from model_results
+	set -a && . ./.env && set +a && $(UV) run python tests/load/latency_report.py
+
+.PHONY: api-key
+api-key: ## New api-gateway key + GATEWAY_API_KEYS entry: make api-key NAME=ui SCOPES=read
+	@test -n "$(NAME)" && test -n "$(SCOPES)" || { echo "usage: make api-key NAME=<client> SCOPES=<scope>[+<scope>]" >&2; exit 1; }
+	$(UV) run python -m api_gateway.keys --name "$(NAME)" --scopes "$(SCOPES)"
+
+# --- Models -------------------------------------------------------------------
+
+.PHONY: models-tiny
+models-tiny: ## Tiny random models + data/models/models.yaml (tests and CI only)
+	$(UV) run python -m safestream_ml.testing data/models --container-root /models

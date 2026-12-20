@@ -24,3 +24,17 @@ cv:
     revision: 96cb0d0342c7afb80cab76ecc58b265fa44da256
     task: single_label
     ignore_labels: [normal]
+
+embedding:
+    # Sentence embeddings for semantic search and near-duplicate detection
+    # (ADR-0016). Apache-2.0, 384 dimensions, mean pooling, normalised, so
+    # Qdrant's cosine score is the similarity. English only; the multilingual
+    # alternative is sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+    # (revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42), also 384 dimensions,
+    # which needs a re-index because the vector spaces differ.
+    name: all-minilm-l6-v2
+    uri: hf://sentence-transformers/all-MiniLM-L6-v2
+    revision: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+    task: embedding
+    max_length: 256
+    dimension: 384

@@ -53,7 +53,9 @@ from safestream_common.tracing import extract_kafka_context
 _log = get_logger(__name__)
 
 _ERROR_TYPE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-DLQ_PUBLISH_POLICY = RetryPolicy(attempts=8, base_delay_s=0.5, max_delay_s=10.0)
+DLQ_PUBLISH_POLICY = RetryPolicy(
+    attempts=8, base_delay_s=0.5, max_delay_s=10.0
+)
 KAFKA_TRANSIENT: tuple[type[BaseException], ...] = (
     KafkaError,
     OSError,
@@ -150,7 +152,7 @@ class ContractConsumer[C: Contract]:
         self,
         backend: ConsumerBackend,
         *,
-        model: type[C],
+        model: type[C] | Mapping[str, type[Contract]],
         handler: Callable[[C, Record], Awaitable[None]],
         dlq_producer: ContractProducer,
         dlq_topic: str,
@@ -167,7 +169,14 @@ class ContractConsumer[C: Contract]:
         dlq_policy: RetryPolicy = DLQ_PUBLISH_POLICY,
     ) -> None:
         self._backend = backend
-        self._model = model
+        # One contract for every subscribed topic, or one per topic (a consumer
+        # that joins several result streams, e.g. the decision engine).
+        self._models: Mapping[str, type[Contract]] | None = (
+            None if isinstance(model, type) else dict(model)
+        )
+        self._model: type[Contract] | None = (
+            model if isinstance(model, type) else None
+        )
         self._handler = handler
         self._dlq = dlq_producer
         self._dlq_topic = dlq_topic
@@ -230,13 +239,30 @@ class ContractConsumer[C: Contract]:
 
     # -- one record ----------------------------------------------------------
 
+    def _model_for(self, record: Record) -> type[Contract]:
+        if self._model is not None:
+            return self._model
+        assert self._models is not None
+        try:
+            return self._models[record.topic]
+        except KeyError:
+            raise _Undecodable(
+                "unexpected_topic",
+                f"no contract configured for {record.topic!r}",
+                None,
+            ) from None
+
     def _decode(self, record: Record) -> C:
+        model = self._model_for(record)
         headers = _headers(record)
-        expected = self._model.SCHEMA_NAME
+        expected = model.SCHEMA_NAME
         if headers.get(HEADER_SCHEMA, expected) != expected:
             raise _Undecodable(
                 "unexpected_schema",
-                f"header schema={headers[HEADER_SCHEMA]!r}, expected {expected!r}",
+                (
+                    f"header schema={headers[HEADER_SCHEMA]!r}, "
+                    f"expected {expected!r}"
+                ),
                 None,
             )
         if record.value is None:
@@ -248,7 +274,8 @@ class ContractConsumer[C: Contract]:
         content_id = _content_id_of(document)
         try:
             validate_document(expected, document)
-            return self._model.model_validate_json(record.value)
+            decoded: C = model.model_validate_json(record.value)  # type: ignore[assignment]
+            return decoded
         except (ContractViolation, ValidationError) as exc:
             raise _Undecodable(
                 "schema_validation", str(exc), content_id

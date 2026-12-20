@@ -1,0 +1,41 @@
+# shared/config/policies.yaml
+# Moderation policy applied by decision-engine (ADR-0015). Read from
+# POLICY_PATH; mounted read-only at /config in Compose.
+#
+# Every decision records `version`. The engine registers the policy (with a
+# hash of its content) in `policy_versions` at startup and refuses to start if
+# the same version was registered with different content: change anything
+# below => bump `version`.
+
+version: "2026.11.1"
+
+# Results each content type waits for. Missing ones after the timeout make
+# the decision `review_required` with reason `incomplete_results`.
+required_workers:
+    text: [nlp, embedding]
+    image: [cv]
+result_timeout_ms: 5000
+
+# Score bands (ARCHITECTURE.md section 6):
+#   score < review          -> allow
+#   review <= score < block -> review_required
+#   score >= block          -> block
+# The most severe band across all categories wins.
+thresholds:
+    review: 0.35
+    block: 0.75
+
+# Stricter bands for the most harmful categories.
+category_thresholds:
+    threat: { review: 0.25, block: 0.60 }
+    severe_toxic: { review: 0.25, block: 0.60 }
+    identity_hate: { review: 0.30, block: 0.70 }
+
+# A near-duplicate of content that was already sanctioned is escalated even
+# when the models score it lower: to `block` if the neighbour was blocked for
+# one of `block_categories`, otherwise to `review_required`. Never lowers a
+# decision.
+semantic_override:
+    enabled: true
+    min_similarity: 0.92
+    block_categories: [threat, severe_toxic, identity_hate]

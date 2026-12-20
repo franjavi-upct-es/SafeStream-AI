@@ -63,7 +63,9 @@ def _pixels(processor: Any, paths: list[Path]) -> torch.Tensor:
 def train(args: argparse.Namespace) -> dict[str, Any]:
     seed_everything(args.seed)
     classes, items = read_image_folder(args.data_dir)
-    train_idx, val_idx = split_indices(len(items), args.val_fraction, args.seed)
+    train_idx, val_idx = split_indices(
+        len(items), args.val_fraction, args.seed
+    )
     train_set = [items[i] for i in train_idx]
     val_set = [items[i] for i in val_idx]
 
