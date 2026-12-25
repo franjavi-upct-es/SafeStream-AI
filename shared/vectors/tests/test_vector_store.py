@@ -11,8 +11,10 @@ from qdrant_client import AsyncQdrantClient
 
 from safestream_common.config import QdrantSettings
 from safestream_common.schemas import (
+    AuditEvent,
     ContentEvent,
     Decision,
+    Reviewer,
     Thresholds,
     utcnow,
 )
@@ -260,3 +262,74 @@ def test_client_uses_settings_and_tls_from_the_url() -> None:
     )
     client = create_client(settings)
     assert client is not None
+
+
+# -- human reviews (Phase 4) ----------------------------------------------------------
+
+
+def reviewed(
+    decision: Decision, action: str, final: str | None = None
+) -> AuditEvent:
+    return AuditEvent(
+        event_id=uuid4(),
+        content_id=decision.content_id,
+        decision_event_id=decision.event_id,
+        action=action,  # type: ignore[arg-type]
+        final_decision=final,  # type: ignore[arg-type]
+        reviewer=Reviewer(id="r-1", role="auditor"),
+        occurred_at=utcnow(),
+    )
+
+
+async def test_an_overturn_replaces_the_verdict_and_survives_redelivery(
+    store: VectorStore,
+) -> None:
+    event = text()
+    blocked = verdict(event, "block")
+    await store.upsert(
+        event, unit(1, 0, 0, 0), model_version=MODEL, decision=blocked
+    )
+    query = unit(1, 0.01, 0, 0)
+
+    async def neighbour_ids() -> list[UUID]:
+        found = await store.neighbours(
+            query,
+            exclude=uuid4(),
+            model_version=MODEL,
+            limit=5,
+            min_similarity=0.5,
+        )
+        return [n.content_id for n in found]
+
+    assert await neighbour_ids() == [event.content_id]
+    await store.apply_review(reviewed(blocked, "escalate"))
+    [hit] = await store.search(query, model_version=MODEL, limit=1)
+    assert hit.decision == "block"  # escalation alone changes nothing
+
+    await store.apply_review(reviewed(blocked, "overturn", "allow"))
+    [hit] = await store.search(query, model_version=MODEL, limit=1)
+    assert hit.decision == "allow"
+    assert await neighbour_ids() == []  # no longer a sanctioned neighbour
+
+    # The machine verdict arriving again must not undo the human one.
+    await store.set_decision(blocked)
+    [hit] = await store.search(query, model_version=MODEL, limit=1)
+    assert hit.decision == "allow"
+
+
+async def test_reviews_of_another_decision_do_not_touch_the_point(
+    store: VectorStore,
+) -> None:
+    event = text()
+    current = verdict(event, "review_required", "insult")
+    await store.upsert(
+        event, unit(1, 0, 0, 0), model_version=MODEL, decision=current
+    )
+    older = verdict(event, "block")  # same content, another decision
+    await store.apply_review(reviewed(older, "overturn", "allow"))
+    [hit] = await store.search(unit(1, 0, 0, 0), model_version=MODEL, limit=1)
+    assert hit.decision == "review_required"
+    # Confirming the current one keeps its verdict.
+    await store.apply_review(reviewed(current, "confirm"))
+    [hit] = await store.search(unit(1, 0, 0, 0), model_version=MODEL, limit=1)
+    assert hit.decision == "review_required"

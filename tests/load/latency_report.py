@@ -1,12 +1,19 @@
 # tests/load/latency_report.py
-"""Latency report from `model_results` (Phase 2 exit criterion: p95 measured).
+"""Latency report from `model_results` and `decisions`.
 
-Two latencies per worker, over a recent window:
+Per worker, over a recent window:
 
 * inference   -- `latency_ms`, model time inside the worker;
 * end_to_end  -- `produced_at - source_occurred_at`: from the moment the
                  content event was created to the moment its result was
                  produced (queueing, media fetch and persistence included).
+
+Per content type (rows `decision:text`, `decision:image`), the SLO itself:
+
+* end_to_end  -- `decided_at - source_occurred_at`: event to final decision,
+                 including the join in decision-engine. Decisions that timed
+                 out are reported separately (`timed_out`), since their
+                 latency is the policy timeout by construction.
 
     make latency                         # Markdown table, last 60 minutes
     python tests/load/latency_report.py --since-minutes 10 --json
@@ -44,12 +51,49 @@ QUERY = text(
       WHERE produced_at >= now() - make_interval(mins => :minutes)
     ) AS recent
     GROUP BY worker
+    UNION ALL
+    SELECT
+      'decision:' || content_type                                 AS worker,
+      count(*)                                                    AS results,
+      NULL, NULL, NULL,
+      percentile_cont(0.50) WITHIN GROUP (ORDER BY e2e_ms),
+      percentile_cont(0.95) WITHIN GROUP (ORDER BY e2e_ms),
+      percentile_cont(0.99) WITHIN GROUP (ORDER BY e2e_ms)
+    FROM (
+      SELECT CASE WHEN d.model_versions @> '[{"worker": "cv"}]'
+                    OR d.missing_workers ? 'cv'
+                  THEN 'image' ELSE 'text' END AS content_type,
+             EXTRACT(EPOCH FROM (d.decided_at - r.occurred_at)) * 1000 AS e2e_ms
+      FROM decisions d
+      JOIN LATERAL (
+        SELECT min(source_occurred_at) AS occurred_at
+        FROM model_results m WHERE m.idempotency_key = d.idempotency_key
+      ) r ON r.occurred_at IS NOT NULL
+      WHERE d.decided_at >= now() - make_interval(mins => :minutes)
+        AND d.reason <> 'incomplete_results'
+    ) AS decided
+    GROUP BY content_type
     ORDER BY worker
     """
 )
 
+TIMED_OUT = text(
+    """
+    SELECT count(*) FROM decisions
+    WHERE reason = 'incomplete_results'
+      AND decided_at >= now() - make_interval(mins => :minutes)
+    """
+)
+
 # Local SLO baseline (ARCHITECTURE.md section 1): event-to-decision p95.
-SLO_P95_MS = {"nlp": 800.0, "cv": 1500.0}
+# Worker rows keep the Phase 2 bound (result produced within the budget).
+SLO_P95_MS = {
+    "nlp": 800.0,
+    "cv": 1500.0,
+    "embedding": 800.0,
+    "decision:text": 800.0,
+    "decision:image": 1500.0,
+}
 
 
 def host_settings() -> DatabaseSettings:
@@ -65,7 +109,7 @@ def host_settings() -> DatabaseSettings:
 
 async def collect(
     settings: DatabaseSettings, minutes: int
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     engine = create_async_engine(settings.url())
     try:
         async with engine.connect() as conn:
@@ -73,6 +117,9 @@ async def collect(
                 (await conn.execute(QUERY, {"minutes": minutes}))
                 .mappings()
                 .all()
+            )
+            timed_out = int(
+                await conn.scalar(TIMED_OUT, {"minutes": minutes}) or 0
             )
     finally:
         await engine.dispose()
@@ -86,10 +133,12 @@ async def collect(
         item["slo_p95_ms"] = slo
         item["within_slo"] = slo is not None and item["end_to_end_p95"] <= slo
         report.append(item)
-    return report
+    return report, timed_out
 
 
-def markdown(report: list[dict[str, Any]], minutes: int) -> str:
+def markdown(
+    report: list[dict[str, Any]], timed_out: int, minutes: int
+) -> str:
     if not report:
         return f"No results in the last {minutes} minutes."
     lines = [
@@ -104,6 +153,10 @@ def markdown(report: list[dict[str, Any]], minutes: int) -> str:
             f"| {r['inference_p99']} | {r['end_to_end_p50']} | {r['end_to_end_p95']} "
             f"| {r['end_to_end_p99']} | {r['slo_p95_ms']} | {'yes' if r['within_slo'] else 'NO'} |"
         )
+    lines += [
+        "",
+        f"Decisions that timed out (incomplete_results): {timed_out}",
+    ]
     return "\n".join(lines)
 
 
@@ -114,11 +167,13 @@ def main(argv: list[str] | None = None) -> int:
         "--json", action="store_true", help="print JSON instead of Markdown"
     )
     args = parser.parse_args(argv)
-    report = asyncio.run(collect(host_settings(), args.since_minutes))
+    report, timed_out = asyncio.run(
+        collect(host_settings(), args.since_minutes)
+    )
     print(
-        json.dumps(report, indent=2)
+        json.dumps({"rows": report, "timed_out": timed_out}, indent=2)
         if args.json
-        else markdown(report, args.since_minutes)
+        else markdown(report, timed_out, args.since_minutes)
     )
     return 0
 

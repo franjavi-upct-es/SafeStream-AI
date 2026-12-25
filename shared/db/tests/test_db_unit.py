@@ -1,7 +1,5 @@
 # shared/db/tests/test_db_unit.py
-"""
-Database package logic that needs no server: settings, mapping, revisions.
-"""
+"""Database package logic that needs no server: settings, mapping, revisions."""
 
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -19,7 +17,7 @@ from safestream_common.schemas import (
 )
 from safestream_db.cli import alembic_config
 from safestream_db.results import result_to_row, row_to_result
-from safestream_db.roles import APP_PRIVILEGES
+from safestream_db.roles import APP_COLUMN_PRIVILEGES, APP_PRIVILEGES
 from safestream_db.settings import AppRoleSettings, DatabaseSettings
 from safestream_db.tables import metadata, model_results
 
@@ -127,8 +125,12 @@ def test_rows_cover_every_column_except_server_defaults() -> None:
 
 def test_revision_history_is_linear_with_a_single_head() -> None:
     scripts = ScriptDirectory.from_config(alembic_config())
-    assert scripts.get_heads() == ["0002"]
-    assert [r.revision for r in scripts.walk_revisions()] == ["0002", "0001"]
+    assert scripts.get_heads() == ["0003"]
+    assert [r.revision for r in scripts.walk_revisions()] == [
+        "0003",
+        "0002",
+        "0001",
+    ]
 
 
 def test_every_table_has_explicit_app_privileges() -> None:
@@ -138,6 +140,10 @@ def test_every_table_has_explicit_app_privileges() -> None:
         mutable = "UPDATE" in privileges or "DELETE" in privileges
         assert mutable == (table == "pending_decisions"), table
         assert "TRUNCATE" not in privileges
+    # The one column-level exception: revoking an API client.
+    assert APP_COLUMN_PRIVILEGES == {
+        "api_clients": {"UPDATE": ("revoked_at",)}
+    }
 
 
 def test_decision_round_trips_through_a_row() -> None:
@@ -197,3 +203,91 @@ def test_decision_rows_cover_every_column_except_server_defaults() -> None:
     row = decision_to_row(decision)
     assert set(row) == {c.name for c in decisions.columns} - {"created_at"}
     assert row["semantic_match"] is None and row["category"] is None
+
+
+def test_content_rows_cover_every_column_except_server_defaults() -> None:
+    from safestream_db.content import content_to_row, row_to_content
+    from safestream_db.tables import content_events
+
+    event = ContentEvent.new_text(
+        "hello", source="api", metadata={"lang": "en"}
+    )
+    row = content_to_row(event)
+    assert set(row) == {c.name for c in content_events.columns} - {"stored_at"}
+    stored = row_to_content(row)
+    assert (stored.text, stored.media_ref, stored.metadata) == (
+        "hello",
+        None,
+        {"lang": "en"},
+    )
+    image = content_to_row(
+        ContentEvent.new_image("s3://raw-media/a.png", source="image-dataset")
+    )
+    assert (
+        image["text"] is None and image["media_ref"] == "s3://raw-media/a.png"
+    )
+
+
+def test_review_round_trips_through_a_row() -> None:
+    from safestream_common.schemas import AuditEvent, Reviewer
+    from safestream_db.audit import review_to_row, row_to_review
+    from safestream_db.tables import audit_reviews
+
+    review = AuditEvent(
+        event_id=uuid4(),
+        content_id=uuid4(),
+        decision_event_id=uuid4(),
+        action="overturn",
+        final_decision="allow",
+        reviewer=Reviewer(id=str(uuid4()), role="auditor"),
+        note="sarcasm, not a threat",
+        occurred_at=utcnow(),
+    )
+    previous = uuid4()
+    row = review_to_row(review, previous)
+    assert set(row) == {c.name for c in audit_reviews.columns} - {"created_at"}
+    stored = row_to_review({**row, "created_at": utcnow()})
+    assert stored.event == review and stored.previous_review_id == previous
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "not-base64!", "aGVsbG8", "MjAyNi0xMS0yMlQxMDowMDowMHxub3QtYS11dWlk"],
+)
+def test_bad_cursors_are_rejected(value: str) -> None:
+    from safestream_db.audit import decode_cursor
+
+    with pytest.raises(ValueError):
+        decode_cursor(value)
+
+
+def test_cursors_round_trip() -> None:
+    from safestream_db.audit import decode_cursor, encode_cursor
+
+    cursor = (datetime(2026, 11, 22, 10, 0, tzinfo=UTC), uuid4())
+    assert decode_cursor(encode_cursor(cursor)) == cursor
+
+
+def test_client_activity_respects_expiry_and_revocation() -> None:
+    from safestream_db.clients import ApiClientRecord
+
+    now = utcnow()
+    client = ApiClientRecord(
+        id=uuid4(),
+        name="ui",
+        key_sha256="a" * 64,
+        scopes=frozenset({"read"}),
+        role=None,
+        rate_limit_per_minute=60,
+        created_at=now,
+        expires_at=None,
+        revoked_at=None,
+    )
+    assert client.active(now)
+    from dataclasses import replace
+
+    assert not replace(client, expires_at=now - timedelta(seconds=1)).active(
+        now
+    )
+    assert replace(client, expires_at=now + timedelta(days=1)).active(now)
+    assert not replace(client, revoked_at=now).active(now)

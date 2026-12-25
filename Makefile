@@ -93,10 +93,37 @@ smoke: env-check ## Integration tests against the running stack
 latency: env-check ## p50/p95/p99 latency report from model_results
 	set -a && . ./.env && set +a && $(UV) run python tests/load/latency_report.py
 
+# API clients live in PostgreSQL; the commands run inside the api-gateway
+# container, with its (application role) credentials.
 .PHONY: api-key
-api-key: ## New api-gateway key + GATEWAY_API_KEYS entry: make api-key NAME=ui SCOPES=read
-	@test -n "$(NAME)" && test -n "$(SCOPES)" || { echo "usage: make api-key NAME=<client> SCOPES=<scope>[+<scope>]" >&2; exit 1; }
-	$(UV) run python -m api_gateway.keys --name "$(NAME)" --scopes "$(SCOPES)"
+api-key: ## New API key: make api-key NAME=ui-fran SCOPES=read+audit ROLE=auditor
+	@test -n "$(NAME)" && test -n "$(SCOPES)" || { echo "usage: make api-key NAME=<client> SCOPES=<scope>[+<scope>] [ROLE=viewer|auditor|supervisor|admin]" >&2; exit 1; }
+	docker compose exec -T api-gateway python -m api_gateway.keys create \
+	  --name "$(NAME)" --scopes "$(SCOPES)" $(if $(ROLE),--role "$(ROLE)")
+
+.PHONY: api-keys
+api-keys: ## List API clients (never their keys)
+	docker compose exec -T api-gateway python -m api_gateway.keys list
+
+.PHONY: api-key-revoke
+api-key-revoke: ## Revoke an API client: make api-key-revoke NAME=ui-fran
+	@test -n "$(NAME)" || { echo "usage: make api-key-revoke NAME=<client>" >&2; exit 1; }
+	docker compose exec -T api-gateway python -m api_gateway.keys revoke --name "$(NAME)"
+
+# --- UI -----------------------------------------------------------------------
+
+.PHONY: ui-install
+ui-install: ## Install the UI's locked npm dependencies
+	cd ui && npm ci
+
+.PHONY: ui-ci
+ui-ci: ## UI lint, typecheck, tests and production build
+	cd ui && npm run lint && npm run typecheck && npm test && npm run build
+
+.PHONY: ui-dev
+ui-dev: env-check ## Vite dev server proxying to the running gateway
+	set -a && . ./.env && set +a && cd ui && \
+	  VITE_API_PROXY_TARGET="http://$${HOST_BIND_ADDRESS}:$${GATEWAY_HTTP_HOST_PORT}" npm run dev -- --host "$${HOST_BIND_ADDRESS}"
 
 # --- Models -------------------------------------------------------------------
 

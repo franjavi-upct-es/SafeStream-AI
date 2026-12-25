@@ -4,7 +4,7 @@
 # Profiles:
 #   core           Redpanda, PostgreSQL, Qdrant, Redis, MinIO, their init jobs
 #                  and the services built so far (ingestion-producer,
-#                  decision-engine, api-gateway).
+#                  decision-engine, api-gateway, ui).
 #   dev            Developer tools on top of core (Redpanda Console).
 #   ml             Inference workers (nlp-worker, cv-worker, embedding-worker);
 #                  needs core.
@@ -31,6 +31,23 @@ x-healthcheck-timing: &healthcheck-timing
     start_period: 20s
 
 # Readiness probe for the Python services (port from their own environment).
+# Shared by the inference workers; each overrides its name and consumer group.
+x-worker-environment: &worker-environment
+    SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
+    ENVIRONMENT: ${ENVIRONMENT:?}
+    LOG_LEVEL: ${LOG_LEVEL:?}
+    OTEL_ENABLED: ${OTEL_ENABLED:?}
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    POSTGRES_DB: ${POSTGRES_DB:?}
+    POSTGRES_USER: ${POSTGRES_APP_USER:?}
+    POSTGRES_PASSWORD: ${POSTGRES_APP_PASSWORD:?}
+    WORKER_HTTP_PORT: ${WORKER_HTTP_PORT:?}
+    WORKER_MODELS_CONFIG_PATH: ${MODELS_CONFIG_PATH:?}
+    HF_TOKEN: ${HF_TOKEN:-}
+
 x-python-readyz: &python-readyz
     - CMD
     - python
@@ -246,7 +263,8 @@ services:
         restart: unless-stopped
 
     # One-shot: buckets plus least-privilege identities for the producer
-    # (write raw-media) and the cv-worker (read raw-media).
+    # (write raw-media), the cv-worker (read raw-media) and the api-gateway
+    # (write raw-media/api/, read raw-media).
     minio-init:
         image: safestream/minio:RELEASE.2025-10-15T17-29-55Z
         profiles: [core, dev]
@@ -265,6 +283,8 @@ services:
             PRODUCER_S3_SECRET_ACCESS_KEY: ${PRODUCER_S3_SECRET_ACCESS_KEY:?}
             CV_S3_ACCESS_KEY_ID: ${CV_S3_ACCESS_KEY_ID:?}
             CV_S3_SECRET_ACCESS_KEY: ${CV_S3_SECRET_ACCESS_KEY:?}
+            GATEWAY_S3_ACCESS_KEY_ID: ${GATEWAY_S3_ACCESS_KEY_ID:?}
+            GATEWAY_S3_SECRET_ACCESS_KEY: ${GATEWAY_S3_SECRET_ACCESS_KEY:?}
         volumes:
             - ./infra/scripts/init-buckets.sh:/scripts/init-buckets.sh:ro
         deploy:
@@ -356,6 +376,8 @@ services:
                 condition: service_completed_successfully
             db-migrate:
                 condition: service_completed_successfully
+            redis:
+                condition: service_healthy
         environment:
             SERVICE_NAME: decision-engine
             SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
@@ -374,6 +396,10 @@ services:
             ENGINE_HTTP_PORT: ${ENGINE_HTTP_PORT:?}
             ENGINE_POLICY_PATH: ${POLICY_PATH:?}
             ENGINE_SWEEP_INTERVAL_S: ${ENGINE_SWEEP_INTERVAL_S:?}
+            # Live fan-out of new verdicts to the api-gateway's WebSockets.
+            REDIS_HOST: redis
+            REDIS_PORT: "6379"
+            REDIS_PASSWORD: ${REDIS_PASSWORD:?}
         ports:
             - "${HOST_BIND_ADDRESS:?}:${DECISION_ENGINE_HTTP_HOST_PORT:?}:${ENGINE_HTTP_PORT:?}"
         volumes:
@@ -395,9 +421,11 @@ services:
         restart: unless-stopped
 
     # ---------------------------------------------------------------------------
-    # api-gateway: public HTTP API. Phase 3 serves GET /v1/search (API key with
-    # the `read` scope); queries are embedded by embedding-worker (ml profile)
-    # and searched in Qdrant with the read-only key (ADR-0016).
+    # api-gateway: the public API and live stream (ADR-0016, ADR-0017):
+    # ingestion, decisions, the triage queue, reviews (the only writer of
+    # content.audit and audit_reviews), search, metrics and WS /ws/stream.
+    # API keys live in api_clients (`make api-key`); limits are counted in
+    # Redis. Search and highlighting need the ml profile.
     # ---------------------------------------------------------------------------
     api-gateway:
         build:
@@ -406,6 +434,14 @@ services:
         image: safestream/api-gateway:${SAFESTREAM_IMAGE_TAG:?}
         profiles: [core, dev]
         depends_on:
+            redpanda-init:
+                condition: service_completed_successfully
+            db-migrate:
+                condition: service_completed_successfully
+            minio-init:
+                condition: service_completed_successfully
+            redis:
+                condition: service_healthy
             qdrant:
                 condition: service_healthy
         environment:
@@ -416,9 +452,27 @@ services:
             OTEL_ENABLED: ${OTEL_ENABLED:?}
             OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
             GATEWAY_HTTP_PORT: ${GATEWAY_HTTP_PORT:?}
-            GATEWAY_API_KEYS: ${GATEWAY_API_KEYS:?}
+            GATEWAY_ALLOWED_ORIGINS: ${GATEWAY_ALLOWED_ORIGINS:?}
+            GATEWAY_RATE_LIMIT_FAIL_OPEN: ${GATEWAY_RATE_LIMIT_FAIL_OPEN:?}
+            KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+            KAFKA_CLIENT_ID: api-gateway
+            POSTGRES_HOST: postgres
+            POSTGRES_PORT: "5432"
+            POSTGRES_DB: ${POSTGRES_DB:?}
+            POSTGRES_USER: ${POSTGRES_APP_USER:?}
+            POSTGRES_PASSWORD: ${POSTGRES_APP_PASSWORD:?}
+            REDIS_HOST: redis
+            REDIS_PORT: "6379"
+            REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+            S3_ENDPOINT_URL: http://minio:9000
+            S3_REGION: ${S3_REGION:?}
+            S3_ACCESS_KEY_ID: ${GATEWAY_S3_ACCESS_KEY_ID:?}
+            S3_SECRET_ACCESS_KEY: ${GATEWAY_S3_SECRET_ACCESS_KEY:?}
+            S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
             EMBEDDING_URL: http://embedding-worker:${WORKER_HTTP_PORT:?}
             EMBEDDING_TOKEN: ${EMBEDDING_API_TOKEN:?}
+            EXPLAIN_URL: http://nlp-worker:${WORKER_HTTP_PORT:?}
+            EXPLAIN_TOKEN: ${EXPLAIN_API_TOKEN:?}
             QDRANT_URL: http://qdrant:6333
             QDRANT_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?}
         ports:
@@ -440,6 +494,38 @@ services:
         restart: unless-stopped
 
     # ---------------------------------------------------------------------------
+    # ui: the triage, search and MLOps views (ADR-0019). nginx serves the
+    # bundle and proxies /v1 and /ws to the api-gateway, so the browser talks
+    # to one origin (listed in GATEWAY_ALLOWED_ORIGINS).
+    # ---------------------------------------------------------------------------
+    ui:
+        build:
+            context: .
+            dockerfile: ui/Dockerfile
+        image: safestream/ui:${SAFESTREAM_IMAGE_TAG:?}
+        profiles: [core, dev]
+        depends_on:
+            api-gateway:
+                condition: service_started
+        environment:
+            UI_HTTP_PORT: ${UI_HTTP_PORT:?}
+            API_GATEWAY_URL: http://api-gateway:${GATEWAY_HTTP_PORT:?}
+        ports:
+            - "${HOST_BIND_ADDRESS:?}:${UI_HTTP_HOST_PORT:?}:${UI_HTTP_PORT:?}"
+        healthcheck:
+            <<: *healthcheck-timing
+            test:
+                [
+                    "CMD-SHELL",
+                    "wget -q -O /dev/null http://127.0.0.1:$${UI_HTTP_PORT}/healthz",
+                ]
+        deploy:
+            resources:
+                limits: { cpus: "0.5", memory: 128M }
+        logging: *logging
+        restart: unless-stopped
+
+    # ---------------------------------------------------------------------------
     # ml profile: inference workers (Phases 2-3). Each consumes content.raw in its
     # own consumer group, stores results in model_results and publishes them to
     # its results topic; never to content.decisions (rule 4).
@@ -457,25 +543,14 @@ services:
                 condition: service_completed_successfully
             db-migrate:
                 condition: service_completed_successfully
-        environment: &worker-environment
+        environment:
+            <<: *worker-environment
             SERVICE_NAME: nlp-worker
-            SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
-            ENVIRONMENT: ${ENVIRONMENT:?}
-            LOG_LEVEL: ${LOG_LEVEL:?}
-            OTEL_ENABLED: ${OTEL_ENABLED:?}
-            OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-            KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
             KAFKA_CLIENT_ID: nlp-worker
             KAFKA_CONSUMER_GROUP_ID: nlp-worker
-            POSTGRES_HOST: postgres
-            POSTGRES_PORT: "5432"
-            POSTGRES_DB: ${POSTGRES_DB:?}
-            POSTGRES_USER: ${POSTGRES_APP_USER:?}
-            POSTGRES_PASSWORD: ${POSTGRES_APP_PASSWORD:?}
-            WORKER_HTTP_PORT: ${WORKER_HTTP_PORT:?}
-            WORKER_MODELS_CONFIG_PATH: ${MODELS_CONFIG_PATH:?}
             WORKER_TORCH_THREADS: ${NLP_TORCH_THREADS:-}
-            HF_TOKEN: ${HF_TOKEN:-}
+            # POST /v1/explain (word highlighting for the api-gateway).
+            WORKER_EXPLAIN_TOKEN: ${EXPLAIN_API_TOKEN:?}
         ports:
             - "${HOST_BIND_ADDRESS:?}:${NLP_WORKER_HTTP_HOST_PORT:?}:${WORKER_HTTP_PORT:?}"
         volumes: &worker-volumes

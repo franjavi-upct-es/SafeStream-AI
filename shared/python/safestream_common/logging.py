@@ -19,15 +19,26 @@ from structlog.types import EventDict, Processor, WrappedLogger
 
 
 def add_trace_context(
-    _logger: WrappedLogger,
-    _method: str,
-    event_dict: EventDict,
+    _logger: WrappedLogger, _method: str, event_dict: EventDict
 ) -> EventDict:
     """Attach the current OpenTelemetry trace and span ids, when any."""
     ctx = trace.get_current_span().get_span_context()
     if ctx.is_valid:
         event_dict["trace_id"] = format(ctx.trace_id, "032x")
         event_dict["span_id"] = format(ctx.span_id, "016x")
+    return event_dict
+
+
+# Extras some libraries attach for terminal rendering; noise in JSON logs.
+_DROPPED_KEYS = ("color_message",)
+
+
+def drop_terminal_extras(
+    _logger: WrappedLogger, _method: str, event_dict: EventDict
+) -> EventDict:
+    """Remove fields meant for coloured consoles (e.g. uvicorn's)."""
+    for key in _DROPPED_KEYS:
+        event_dict.pop(key, None)
     return event_dict
 
 
@@ -42,10 +53,7 @@ def _service_adder(service_name: str) -> Processor:
 
 
 def configure_logging(
-    service_name: str,
-    level: str = "INFO",
-    *,
-    stream: TextIO | None = None,
+    service_name: str, level: str = "INFO", *, stream: TextIO | None = None
 ) -> None:
     """Route structlog and stdlib logging to JSON lines on `stream`.
 
@@ -76,7 +84,11 @@ def configure_logging(
     )
 
     formatter = structlog.stdlib.ProcessorFormatter(
-        foreign_pre_chain=[*shared, structlog.stdlib.ExtraAdder()],
+        foreign_pre_chain=[
+            *shared,
+            structlog.stdlib.ExtraAdder(),
+            drop_terminal_extras,
+        ],
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             structlog.processors.format_exc_info,
@@ -91,8 +103,14 @@ def configure_logging(
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(numeric_level)
+    # Libraries also warn through `warnings` (printed raw to stderr by
+    # default); route them through logging so they are JSON too (rule 10).
+    # Re-arm on every call: something else (e.g. a test runner) may have
+    # restored `warnings.showwarning` while logging still believes it owns it.
+    logging.captureWarnings(False)
+    logging.captureWarnings(True)
 
-    # Uvicorn installs its own handlers; let records propagate to root instead
+    # Uvicorn installs its own handlers; let records propagate to root instead.
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         lib_logger = logging.getLogger(name)
         lib_logger.handlers = []

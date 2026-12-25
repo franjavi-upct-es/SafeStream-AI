@@ -8,10 +8,14 @@ version = "0.1.0"
 description = "SafeStream AI API gateway"
 requires-python = ">=3.12"
 dependencies = [
-  "safestream-common",    # settings, logging, tracing, health router, contracts
-  "safestream-vectors",   # read-only Qdrant search
-  "httpx>=0.27,<1",       # async client for embedding-worker's /v1/embed
-  "uvicorn>=0.32,<1",     # ASGI server
+  "safestream-common[redis,s3]",   # settings, logging, tracing, contracts; fan-out; S3
+  "safestream-db",                 # API clients, decisions, reviews, metrics
+  "safestream-vectors",            # read-only Qdrant search
+  "httpx>=0.27,<1",                # async client for embedding-worker's /v1/embed
+  "uvicorn>=0.32,<1",              # ASGI server
+  "websockets>=15,<18",            # WebSocket protocol implementation for uvicorn (WS /ws/stream)
+  "anyio>=4.4,<5",                 # structured concurrency for WebSocket sessions (Starlette already uses it)
+  "python-multipart>=0.0.33,<0.1", # multipart parsing for image uploads
 ]
 
 [project.scripts]
@@ -19,6 +23,7 @@ api-gateway = "api_gateway.__main__:main"
 
 [tool.uv.sources]
 safestream-common = { workspace = true }
+safestream-db = { workspace = true }
 safestream-vectors = { workspace = true }
 
 [build-system]

@@ -10,6 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from safestream_common.config import (
     ConsumerSettings,
     KafkaSettings,
+    RedisSettings,
     ServiceSettings,
     TopicSettings,
 )
@@ -32,6 +33,8 @@ class EngineSettings(BaseSettings):
     # How long a claimed expired item is reserved before another replica may
     # retry it.
     lease_s: float = Field(default=30.0, gt=0)
+    # Announce verdicts on Redis for live views (needs REDIS_*)
+    fanout_enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,14 +45,17 @@ class AppSettings:
     database: DatabaseSettings
     topics: TopicSettings
     engine: EngineSettings
+    redis: RedisSettings | None = None
 
     @classmethod
     def from_env(cls) -> "AppSettings":
+        engine = EngineSettings()  # type: ignore[call-arg]
         return cls(
             service=ServiceSettings(),  # type: ignore[call-arg]
             kafka=KafkaSettings(),  # type: ignore[call-arg]
             consumer=ConsumerSettings(),  # type: ignore[call-arg]
             database=DatabaseSettings(),  # type: ignore[call-arg]
-            topic=TopicSettings(),
-            engine=EngineSettings(),  # type: ignore[call-arg]
+            topics=TopicSettings(),
+            engine=engine,
+            redis=RedisSettings() if engine.fanout_enabled else None,  # type: ignore[call-arg]
         )

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from safestream_common.config import (
@@ -30,6 +30,13 @@ class WorkerSettings(BaseSettings):
     models_config_path: Path
     # Intra-op threads for torch; unset = torch default (all cores).
     torch_threads: int | None = Field(default=None, ge=1, le=256)
+    # Bearer token for POST /v1/explain (word highlighting for auditor,
+    # called by the api-gateway).
+    explain_token: SecretStr = Field(min_length=24)
+    explain_max_chars: int = Field(default=2_000, ge=1, le=20_000)
+    explain_max_words: int = Field(default=64, ge=1, le=256)
+    # Explanations wait for each other (one at a time, next to inference).
+    explain_timeout_s: float = Field(default=10.0, gt=0, le=120)
 
     @field_validator("torch_threads", mode="before")
     @classmethod

@@ -8,8 +8,7 @@ version = "0.1.0"
 description = "SafeStream AI ingestion producer"
 requires-python = ">=3.12"
 dependencies = [
-  "safestream-common",            # shared contracts and service plumbing
-  "boto3>=1.35,<2",               # S3 API client for MinIO locally and S3 in production
+  "safestream-common[s3]",        # shared contracts, plumbing and the S3 client
   "pillow>=11.0,<12",             # synthetic image generation (ADR-0010)
   "uvicorn>=0.32,<1",             # ASGI server for the health endpoints
 ]

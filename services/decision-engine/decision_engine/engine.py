@@ -16,6 +16,12 @@ Inputs (one consumer, four topics): `content.raw` and the three
 
 A crash between storing and publishing leaves the pending row behind; the
 sweeper then finds the stored decision and publishes it.
+
+Phase 4 (ADR-0018): content events are also stored in `content_events`, so
+auditors can read what was judged, and every new verdict is announced on the
+Redis `decisions` channel for live views. That announcement is best effort:
+a Redis outage is logged and counted, never retried, and never blocks a
+decision (ADR-0005).
 """
 
 import asyncio
@@ -33,6 +39,7 @@ from opentelemetry.trace import Tracer
 from decision_engine.policy import Outcome, Policy, content_type_of, decide
 from safestream_common.config import TopicSettings
 from safestream_common.consumer import Record
+from safestream_common.fanout import Broker, decision_message
 from safestream_common.kafka import ContractProducer
 from safestream_common.logging import get_logger
 from safestream_common.schemas import (
@@ -46,6 +53,7 @@ from safestream_common.schemas import (
     Worker,
     utcnow,
 )
+from safestream_db.content import StoredContent
 from safestream_db.decisions import PendingItem
 
 _log = get_logger(__name__)
@@ -55,6 +63,12 @@ class DecisionStore(Protocol):
     async def find(self, idempotency_key: str) -> Decision | None: ...
 
     async def save(self, decision: Decision) -> tuple[Decision, bool]: ...
+
+
+class ContentStore(Protocol):
+    async def save(self, event: ContentEvent) -> bool: ...
+
+    async def get(self, idempotency_key: str) -> StoredContent | None: ...
 
 
 class PendingStore(Protocol):
@@ -88,9 +102,15 @@ class EngineStats:
     republished: int = 0
     sweeps: int = 0
     sweep_errors: int = 0
+    content_stored: int = 0
+    fanout_published: int = 0
+    fanout_failed: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "content_stored": self.content_stored,
+            "fanout_published": self.fanout_published,
+            "fanout_failed": self.fanout_failed,
             "decided": dict(self.decided),
             "reasons": dict(self.reasons),
             "duplicates": self.duplicates,
@@ -144,6 +164,13 @@ def build_decision(
         missing_workers=outcome.missing_workers,
         decided_at=decided_at,
     )
+
+
+def decided_content_type(decision: Decision) -> ContentType:
+    """The content type a verdict was for, from the workers it involved."""
+    workers = {m.worker for m in decision.model_versions}
+    workers |= set(decision.missing_workers)
+    return "image" if "cv" in workers else "text"
 
 
 def reproduce(
@@ -201,6 +228,9 @@ class DecisionEngine:
         results: ResultLookup,
         producer: ContractProducer,
         topics: TopicSettings,
+        content: ContentStore,
+        broker: Broker | None = None,
+        decisions_channel: str = "safestream:decisions",
         tracer: Tracer | None = None,
         clock: Callable[[], datetime] = utcnow,
         lease: timedelta = timedelta(seconds=30),
@@ -213,6 +243,9 @@ class DecisionEngine:
         self._results = results
         self._producer = producer
         self._topic = topics.decisions
+        self._content = content
+        self._broker = broker
+        self._channel = decisions_channel
         self._tracer = tracer or trace.get_tracer(__name__)
         self._clock = clock
         self._timeout = timedelta(milliseconds=policy.result_timeout_ms)
@@ -228,6 +261,8 @@ class DecisionEngine:
     ) -> None:
         if isinstance(event, ContentEvent):
             content_type: ContentType = event.content_type
+            if await self._content.save(event):
+                self.stats.content_stored += 1
         else:
             content_type = content_type_of(event.worker)
         key = event.idempotency_key
@@ -294,6 +329,8 @@ class DecisionEngine:
                 self.stats.reasons[stored.reason] += 1
             await self._producer.publish(self._topic, stored)
             await self._pending.remove(key)
+        if created:
+            await self.announce(stored)
         _log.info(
             "decided",
             content_id=str(content_id),
@@ -306,6 +343,32 @@ class DecisionEngine:
             created=created,
         )
         return stored
+
+    async def announce(self, decision: Decision) -> None:
+        """Best-effort live fan-out of a verdict (never raises)."""
+        if self._broker is None:
+            return
+        try:
+            content = await self._content.get(decision.idempotency_key)
+            message = decision_message(
+                decision,
+                content_type=(
+                    content.content_type
+                    if content is not None
+                    else decided_content_type(decision)
+                ),
+                source=content.source if content is not None else None,
+                text=content.text if content is not None else None,
+            )
+            await self._broker.publish(self._channel, message)
+            self.stats.fanout_published += 1
+        except Exception:
+            self.stats.fanout_failed += 1
+            _log.warning(
+                "decision_fanout_failed",
+                content_id=str(decision.content_id),
+                exc_info=True,
+            )
 
     # -- timeouts -------------------------------------------------------------
 
@@ -321,6 +384,7 @@ class DecisionEngine:
                 self.stats.republished += 1
                 await self._producer.publish(self._topic, existing)
                 await self._pending.remove(item.idempotency_key)
+                await self.announce(existing)
                 continue
             await self.try_decide(
                 item.idempotency_key,

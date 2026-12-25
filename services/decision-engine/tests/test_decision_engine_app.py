@@ -18,6 +18,7 @@ from decision_engine.app import Stores, create_app
 from decision_engine.config import AppSettings, EngineSettings
 from decision_engine.policy import load_policy
 from decision_engine.testing import (
+    InMemoryContentStore,
     InMemoryDecisionStore,
     InMemoryPendingStore,
     InMemoryPolicyRegistry,
@@ -29,6 +30,7 @@ from safestream_common.config import (
     ServiceSettings,
     TopicSettings,
 )
+from safestream_common.fanout import InMemoryBroker
 from safestream_common.schemas import (
     ContentEvent,
     Decision,
@@ -94,6 +96,7 @@ def stores(
         decisions=InMemoryDecisionStore(),
         pending=InMemoryPendingStore(utcnow),
         results=results,
+        content=InMemoryContentStore(),
         policies=policies,
         ping=ping,
         close=close,
@@ -167,11 +170,13 @@ def test_engine_joins_topics_registers_policy_and_dead_letters_garbage() -> (
         ]
     )
     policies = InMemoryPolicyRegistry()
+    broker = InMemoryBroker()
     app = create_app(
         settings(),
         producer_backend=producer,
         consumer_backend=consumer,
         stores=stores(results, policies),
+        broker=broker,
         tracer_provider=TracerProvider(),
     )
     with TestClient(app) as client:
@@ -209,6 +214,17 @@ def test_engine_joins_topics_registers_policy_and_dead_letters_garbage() -> (
         str(image.content_id).encode(),
     }
 
+    # Both verdicts were announced for live views, with the stored text.
+    announced = {m["data"]["content_id"]: m for _, m in broker.published}
+    assert set(announced) == {str(text.content_id), str(image.content_id)}
+    assert (
+        announced[str(text.content_id)]["data"]["preview"]
+        == "you are an idiot"
+    )
+    assert announced[str(image.content_id)]["data"]["content_type"] == "image"
+    assert {c for c, _ in broker.published} == {"safestream:decisions"}
+    assert status["engine"]["content_stored"] == 2
+
     [dead] = [parse(DlqEnvelope, m["value"]) for m in producer.on(TOPICS.dlq)]
     assert dead.error.type == "unexpected_schema"
 
@@ -222,6 +238,7 @@ def test_policy_conflict_stops_the_engine(tmp_path: Path) -> None:
         producer_backend=FakeProducerBackend(),
         consumer_backend=FakeConsumerBackend(),
         stores=stores(InMemoryResultLookup(), policies),
+        broker=InMemoryBroker(),
         tracer_provider=TracerProvider(),
     )
     with TestClient(app) as client:

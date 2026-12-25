@@ -3,8 +3,8 @@
 
 import uvicorn
 
-from nlp_worker.config import AppSettings
 from nlp_worker.app import create_app
+from nlp_worker.config import AppSettings
 
 
 def main() -> None:

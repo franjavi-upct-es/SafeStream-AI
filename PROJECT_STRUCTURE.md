@@ -16,22 +16,28 @@ safestream-ai/
 ├── docker-compose.observability.yml
 ├── .env.example                    ✅  every Compose variable, documented
 ├── .dockerignore                   ✅
-├── Makefile                        ✅  sync, lint, test, up, smoke, api-key, ...
+├── Makefile                        ✅  sync, lint, test, up, smoke, api-key, ui-ci, ...
 ├── pyproject.toml                  ✅  uv workspace root + tool config
 ├── uv.lock                         ✅
-├── .github/workflows/ci.yml        ✅  contracts, python, compose, integration
+├── .github/workflows/ci.yml        ✅  contracts, python, ui, compose, integration
 ├── data/                               gitignored; datasets (/datasets) and models (/models)
 ├── services/
-│   ├── api-gateway/                          ✅  Phase 3: search; Phase 4: the rest
+│   ├── api-gateway/                          ✅  the only public service (ADR-0017)
 │   │   ├── api_gateway/                      ✅
 │   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
-│   │   │   ├── app.py                        ✅  probes, /status, GET /v1/search
-│   │   │   ├── auth.py                       ✅  scoped API keys (sha256 entries)
-│   │   │   ├── keys.py                       ✅  `make api-key` generator
-│   │   │   ├── config.py                     ✅  GATEWAY_* / EMBEDDING_* settings
+│   │   │   ├── app.py                        ✅  probes, /status, every /v1 route, WS /ws/stream
+│   │   │   ├── services.py                   ✅  service protocols + production wiring
+│   │   │   ├── auth.py                       ✅  Principal, key hashing, cached Authenticator
+│   │   │   ├── keys.py                       ✅  api_clients CLI (`make api-key[s|-revoke]`)
+│   │   │   ├── ratelimit.py                  ✅  Redis one-minute windows + headers
+│   │   │   ├── reviews.py                    ✅  who may confirm / overturn / escalate
+│   │   │   ├── stream.py                     ✅  Redis Hub + WebSocket sessions
+│   │   │   ├── media.py                      ✅  image sniffing, raw-media put/read
+│   │   │   ├── models.py                     ✅  request / response bodies
+│   │   │   ├── config.py                     ✅  GATEWAY_* / EMBEDDING_* / EXPLAIN_* settings
 │   │   │   ├── embedding_client.py           ✅  embedding-worker POST /v1/embed
-│   │   │   ├── routers/                          Phase 4
-│   │   │   └── rate_limit/                       Phase 4 (Redis)
+│   │   │   ├── explain_client.py             ✅  nlp-worker POST /v1/explain + Redis cache
+│   │   │   └── testing.py                    ✅  in-memory services + Harness for unit tests
 │   │   ├── pyproject.toml                    ✅
 │   │   ├── Dockerfile                        ✅
 │   │   └── tests/                            ✅
@@ -49,7 +55,7 @@ safestream-ai/
 │   ├── nlp-worker/                           ✅
 │   │   ├── nlp_worker/                       ✅
 │   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
-│   │   │   ├── app.py                        ✅  wiring: models.yaml, DB, runtime
+│   │   │   ├── app.py                        ✅  wiring: models.yaml, DB, runtime, POST /v1/explain
 │   │   │   ├── config.py                     ✅  WORKER_* settings
 │   │   │   └── model.py                      ✅  event -> text predictor
 │   │   ├── pyproject.toml                    ✅
@@ -68,46 +74,30 @@ safestream-ai/
 │   ├── embedding-worker/                     ✅
 │   │   ├── embedding_worker/                 ✅
 │   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
-│   │   │   ├── app.py                        ✅  runtime, decisions follower, POST /v1/embed
+│   │   │   ├── app.py                        ✅  runtime, decisions + audit follower, POST /v1/embed
 │   │   │   ├── config.py                     ✅  WORKER_* settings
 │   │   │   └── model.py                      ✅  embed -> neighbours -> Qdrant upsert
 │   │   ├── pyproject.toml                    ✅
 │   │   ├── Dockerfile                        ✅
 │   │   └── tests/                            ✅
-│   ├── decision-engine/                      ✅
-│   │   ├── decision_engine/                  ✅
-│   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
-│   │   │   ├── app.py                        ✅  wiring: policy registration, consumer, sweeper
-│   │   │   ├── config.py                     ✅  ENGINE_* settings
-│   │   │   ├── engine.py                     ✅  join, decide, timeout sweeper, reproduce()
-│   │   │   ├── policy.py                     ✅  policies.yaml model + pure decide()
-│   │   │   └── testing.py                    ✅  in-memory stores for unit tests
-│   │   ├── pyproject.toml                    ✅
-│   │   ├── Dockerfile                        ✅
-│   │   └── tests/                            ✅
-│   ├── audit-service/
-│   │   ├── audit_service/
-│   │   │   ├── main.py
-│   │   │   ├── audit.py
-│   │   │   └── models.py
-│   │   ├── pyproject.toml
-│   │   ├── Dockerfile
-│   │   └── tests/
-│   └── websocket-gateway/
-│       ├── websocket_gateway/
-│       │   ├── main.py
-│       │   ├── pubsub.py
-│       │   └── connection_manager.py
-│       ├── pyproject.toml
-│       ├── Dockerfile
-│       └── tests/
+│   └── decision-engine/                      ✅
+│       ├── decision_engine/                  ✅
+│       │   ├── __main__.py                   ✅  entry point (uvicorn)
+│       │   ├── app.py                        ✅  wiring: policy registration, consumer, sweeper
+│       │   ├── config.py                     ✅  ENGINE_* settings
+│       │   ├── engine.py                     ✅  join, decide, store content, announce, sweeper
+│       │   ├── policy.py                     ✅  policies.yaml model + pure decide()
+│       │   └── testing.py                    ✅  in-memory stores for unit tests
+│       ├── pyproject.toml                    ✅
+│       ├── Dockerfile                        ✅
+│       └── tests/                            ✅
 ├── ml/                                   ✅  safestream-ml package
 │   ├── safestream_ml/
 │   │   ├── config.py                         ✅  models.yaml schema, label mapping
 │   │   ├── loading.py                        ✅  hf:// and file:// sources
 │   │   ├── testing.py                        ✅  tiny random models (tests, CI)
 │   │   ├── inference/
-│   │   │   ├── nlp_predictor.py              ✅  TextClassifier
+│   │   │   ├── nlp_predictor.py              ✅  TextClassifier, occlusion explain()
 │   │   │   ├── cv_predictor.py               ✅  ImageClassifier, safe decoding
 │   │   │   ├── labels.py                     ✅  logits -> category scores
 │   │   │   └── embedding_predictor.py        ✅  TextEmbedder (SentenceTransformers)
@@ -122,21 +112,28 @@ safestream-ai/
 │   ├── tests/                                ✅
 │   ├── pyproject.toml                        ✅  CPU-only torch index
 │   └── notebooks/
-├── ui/
+├── ui/                                   ✅  React 19 + Vite 8 + Tailwind 4 (ADR-0019)
 │   ├── src/
-│   │   ├── components/
+│   │   ├── api/                              ✅  types.ts (gateway bodies), client.ts (Api, key store)
+│   │   ├── lib/                              ✅  severity, highlight, queue, keys, format
+│   │   ├── hooks/                            ✅  useStream (WS + reconnect), useHotkeys
+│   │   ├── components/                       ✅  VerdictTag, ScoreBars, HighlightedText, ImagePreview, ...
 │   │   ├── views/
-│   │   │   ├── TriageView.tsx
-│   │   │   ├── SemanticSearchView.tsx
-│   │   │   └── MLOpsView.tsx
-│   │   ├── api/
-│   │   ├── hooks/
-│   │   ├── lib/
-│   │   └── main.tsx
-│   ├── public/
-│   ├── package.json
-│   ├── vite.config.ts
-│   └── tailwind.config.ts
+│   │   │   ├── TriageView.tsx                ✅  queue + focused item + keyboard actions
+│   │   │   ├── SemanticSearchView.tsx        ✅
+│   │   │   ├── MLOpsView.tsx                 ✅  skeleton over /v1/metrics/summary
+│   │   │   └── LoginView.tsx                 ✅
+│   │   ├── test/                             ✅  Vitest setup + fixtures (FakeSocket)
+│   │   ├── App.tsx, main.tsx, index.css      ✅  shell, theme tokens (Tailwind 4 @theme)
+│   │   └── **/*.test.ts(x)                   ✅  next to the code they test
+│   ├── public/favicon.svg                    ✅
+│   ├── nginx/default.conf.template           ✅  static files + /v1, /ws proxy + CSP
+│   ├── Dockerfile                            ✅  node build stage -> nginx-unprivileged
+│   ├── package.json, package-lock.json       ✅  exact versions
+│   ├── .npmrc, .nvmrc                        ✅  legacy-peer-deps; Node 22
+│   ├── vite.config.ts                        ✅  dev proxy (VITE_API_PROXY_TARGET) + Vitest
+│   ├── eslint.config.js, tsconfig*.json      ✅
+│   └── index.html                            ✅
 ├── infra/
 │   ├── docker/
 │   │   ├── minio/Dockerfile                  ✅  MinIO + mc from source (ADR-0012)
@@ -152,7 +149,7 @@ safestream-ai/
 │   │   └── tempo/
 │   └── scripts/
 │       ├── init-topics.sh                    ✅  topics + auto-create off (redpanda-init)
-│       ├── init-buckets.sh                   ✅  buckets + producer identity (minio-init)
+│       ├── init-buckets.sh                   ✅  buckets + per-service identities (minio-init)
 │       ├── healthcheck.sh                    ✅  host-side stack health summary
 │       ├── check-image-sources.sh            ✅  images contain the checked-out code
 │       └── seed-db.sh
@@ -171,6 +168,10 @@ safestream-ai/
 │   │   │   ├── tables.py                     ✅  SQLAlchemy Core tables
 │   │   │   ├── results.py                    ✅  model_results repository
 │   │   │   ├── decisions.py                  ✅  decisions, pending joins, policy registry
+│   │   │   ├── content.py                    ✅  content_events repository
+│   │   │   ├── clients.py                    ✅  api_clients repository
+│   │   │   ├── audit.py                      ✅  audit_reviews + decision read model (queue)
+│   │   │   ├── metrics.py                    ✅  MLOps summary queries
 │   │   │   ├── roles.py                      ✅  least-privilege app role
 │   │   │   ├── settings.py                   ✅  POSTGRES_* settings
 │   │   │   ├── cli.py                        ✅  safestream-db migrate|current|check
@@ -180,12 +181,14 @@ safestream-ai/
 │   │   └── pyproject.toml                    ✅
 │   ├── vectors/                              ✅  safestream-vectors package
 │   │   ├── safestream_vectors/
-│   │   │   └── store.py                      ✅  Qdrant collection: upsert, neighbours, search
+│   │   │   └── store.py                      ✅  Qdrant collection: upsert, neighbours, search, reviews
 │   │   ├── tests/                            ✅
 │   │   └── pyproject.toml                    ✅
 │   ├── python/                               ✅  safestream-common package
 │   │   ├── safestream_common/
-│   │   │   ├── config.py                     ✅  service / Kafka / S3 / Qdrant / topic settings
+│   │   │   ├── config.py                     ✅  service / Kafka / S3 / Qdrant / Redis / topic settings
+│   │   │   ├── fanout.py                     ✅  Redis pub/sub broker + live messages ([redis] extra)
+│   │   │   ├── internal_auth.py              ✅  bearer-token guard for internal endpoints
 │   │   │   ├── logging.py                    ✅  JSON logs + trace ids
 │   │   │   ├── tracing.py                    ✅  OTel provider + Kafka propagation
 │   │   │   ├── schemas.py                    ✅  contract models + validation + `check`
@@ -208,7 +211,8 @@ safestream-ai/
 │   │   ├── test_phase1_smoke.py              ✅  Phase 1 exit criteria
 │   │   ├── test_phase2_workers.py            ✅  Phase 2 exit criteria
 │   │   ├── test_phase3_decisions.py          ✅  Phase 3 exit criteria
-│   │   ├── stack.py                          ✅  shared helpers (env, Kafka, Postgres)
+│   │   ├── test_phase4_api.py                ✅  Phase 4 exit criteria (UI, auth, limits, reviews)
+│   │   ├── stack.py                          ✅  shared helpers (env, Kafka, Postgres, API keys, HTTP)
 │   │   ├── test_db_results.py                ✅  migrations, repository, privileges
 │   │   └── make_jigsaw_csv.py                ✅  generated Jigsaw-format CSV
 │   ├── e2e/
@@ -236,7 +240,7 @@ safestream-ai/
   names must be unique across the workspace. Reusable fakes live in
   `safestream_common.testing` and `safestream_ml.testing`; service-specific ones
   in a service-prefixed module (e.g. `producer_fakes.py`) or the service's own
-  `testing.py` (`decision_engine.testing`).
+  `testing.py` (`decision_engine.testing`, `api_gateway.testing`).
 - The moderation policy is configuration (`shared/config/policies.yaml`,
   ADR-0015); changing it requires a new `version`.
 - Models are configuration (`shared/config/models.yaml`, ADR-0013). Hub models
@@ -260,7 +264,11 @@ safestream-ai/
   traces, and tests. Images run as a non-root user.
 - Compose has no fallbacks for deployment values; `.env.example` documents every
   variable.
-- UI reads `VITE_API_URL` and `VITE_WS_URL`; no hard-coded localhost in source.
+- The UI calls relative paths (`/v1`, `/ws`) on its own origin; nginx (or the
+  Vite dev server, via `VITE_API_PROXY_TARGET`) proxies them. No host names in
+  UI source.
+- UI dependencies are pinned exactly; `make ui-ci` runs lint, typecheck, tests
+  and build.
 - New files start with a comment holding their repository-relative path
   (Markdown and JSON excepted).
 - Load tests live in `tests/load` and must cover ingestion, inference, and

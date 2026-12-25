@@ -34,7 +34,7 @@ class WorkerSettings(BaseSettings):
     neighbours_limit: int = Field(default=5, ge=1, le=10)
     # Report neighbours from the similarity up; the policy's own
     # `semantic_override.min_similarity` decides whether one escalates.
-    neighbour_min_similarity: float = Field(default=0.80, ge=0.0, le=1.0)
+    neighbour_min_similarity: float = Field(default=0.80, gt=0.0, le=1.0)
     # Bearer token for POST /v1/embed (internal callers such as api-gateway).
     embed_token: SecretStr = Field(min_length=24)
     embed_max_texts: int = Field(default=16, ge=1, le=256)

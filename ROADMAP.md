@@ -95,20 +95,40 @@ image embeddings; using human-reviewed outcomes instead of machine verdicts for
 the semantic override (Phase 4 audit); throughput beyond ~2 events/s with real
 models on 2 vCPUs (Phase 6 scaling).
 
-## Phase 4 — Weeks 7–8: API, WebSocket, and Audit UI
+## Phase 4 — Weeks 7–8: API, WebSocket, and Audit UI ✅
 
 **Goals:** operator-ready triage and audit workflows.
 
-- Extend the FastAPI API gateway (search and static API keys since Phase 3) with
-  ingestion, decision lookup, an `api_clients` table and Redis rate limiting.
-- Implement `WS /ws/stream` and Redis pub/sub fan-out.
-- Build React/Vite/Tailwind Triage View with severity colors and NLP
-  highlighting.
-- Build Semantic Search View and MLOps View skeleton.
-- Add keyboard-first audit actions.
+- [x] Extend the api-gateway into the only public edge (ADR-0017): text and
+      image ingestion, decision lookup and review queue, API keys in an
+      `api_clients` table (scopes, reviewer roles, expiry, revocation,
+      `make api-key`) and Redis rate limiting per client.
+- [x] Implement `WS /ws/stream` with Redis pub/sub fan-out (decision-engine
+      announces verdicts, the gateway announces reviews; first-frame auth,
+      origin check, back-pressure).
+- [x] Record human reviews append-only with linear history and conflict
+      detection (`audit_reviews`, `content.audit`); content for auditors in
+      `content_events`; overturns flow back into Qdrant (ADR-0018).
+- [x] Build the React/Vite/Tailwind Triage View with severity colours and NLP
+      highlighting (word occlusion served by nlp-worker, ADR-0019).
+- [x] Build the Semantic Search View and the MLOps View skeleton
+      (`GET /v1/metrics/summary`).
+- [x] Add keyboard-first audit actions (`j`/`k`, `c`, `a`/`b`, `e`, `n`, `h`,
+      `v`, `?`).
 
 **Exit criteria:** UI receives live decisions; auditors can review, resolve, and
-search semantically; auth and rate limits are tested.
+search semantically; auth and rate limits are tested. Checked by
+`tests/integration/test_phase4_api.py` (a live decision reaches the UI's
+WebSocket within 1 s; escalate → stale conflict → supervisor overturn, stored,
+published, pushed live and applied in Qdrant; scopes, roles, expiry, origin and
+429 rate limits) and the UI unit tests (`make ui-ci`).
+
+**Carried forward:** `POST /v1/moderate`, synchronous moderation (Phase 5); a
+retention and purge job for `content_events` and raw media (Phase 5 security);
+per-service database roles and Kafka ACLs (from Phase 3); a review that arrives
+before embedding-worker has upserted the item is not applied to Qdrant (rare;
+Phase 5); SSO instead of personal API keys for reviewers (Phase 5); throughput
+at 5 events/s with real models (Phase 6).
 
 ## Phase 5 — Weeks 9–10: MLOps, Observability, and Security Hardening
 
@@ -120,7 +140,10 @@ search semantically; auth and rate limits are tested.
   confusion matrix.
 - Add MLflow model registry and promotion gates.
 - Implement drift checks and retraining recommendations.
-- Add RBAC, audit immutability, retention policy, and PII-redaction hooks.
+- Add SSO for reviewers, per-service database roles and Kafka ACLs, retention
+  policy, and PII-redaction hooks (RBAC and immutable audit records exist since
+  Phase 4).
+- Add `POST /v1/moderate` for synchronous B2B moderation.
 - Add integration and end-to-end tests.
 
 **Exit criteria:** dashboards are live; traces cross service boundaries; model

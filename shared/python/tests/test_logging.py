@@ -96,3 +96,27 @@ def test_reconfiguring_does_not_duplicate_handlers(
 def test_unknown_level_is_rejected() -> None:
     with pytest.raises(ValueError):
         configure_logging("x", "LOUD")
+
+
+def test_terminal_only_extras_are_dropped(stream: io.StringIO) -> None:
+    logging.getLogger("uvicorn.error").info(
+        "running", extra={"color_message": "\x1b[1mrunning\x1b[0m"}
+    )
+    [record] = lines(stream)
+    assert record["event"] == "running"
+    assert "color_message" not in record
+
+
+def test_python_warnings_become_json_records(stream: io.StringIO) -> None:
+    import warnings
+
+    # pytest records warnings itself, so call the hook that
+    # logging.captureWarnings(True) installed, as Python would.
+    warnings.showwarning(
+        UserWarning("unauthenticated hub request"), UserWarning, "hub.py", 1
+    )
+
+    [record] = lines(stream)
+    assert record["logger"] == "py.warnings"
+    assert record["level"] == "warning"
+    assert "unauthenticated hub request" in record["event"]

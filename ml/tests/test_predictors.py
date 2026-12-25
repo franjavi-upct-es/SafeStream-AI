@@ -177,3 +177,51 @@ def test_dimension_mismatch_is_rejected(tiny_config: ModelsConfig) -> None:
     )
     with pytest.raises(EmbeddingDimensionMismatch, match="384"):
         TextEmbedder.load(spec)
+
+
+# -- explanations (occlusion) -------------------------------------------------
+
+
+def test_explanations_cover_each_word_with_character_offsets(
+    tiny_config: ModelsConfig,
+) -> None:
+    classifier = TextClassifier.load(tiny_config.require("nlp"))
+    text = "you are  an idiot!"
+    explanation = classifier.explain(text)
+    assert explanation.category in JIGSAW_LABELS
+    assert [text[s.start : s.end] for s in explanation.spans] == [
+        "you",
+        "are",
+        "an",
+        "idiot!",
+    ]
+    assert explanation.truncated is False
+    [scores] = classifier.predict([text])
+    assert explanation.score == pytest.approx(scores[explanation.category])
+    # The default category is the highest-scoring one.
+    assert scores[explanation.category] == max(scores.values())
+
+
+def test_a_word_weight_is_the_score_drop_when_it_is_removed(
+    tiny_config: ModelsConfig,
+) -> None:
+    classifier = TextClassifier.load(tiny_config.require("nlp"))
+    explanation = classifier.explain("hello world", category="toxic")
+    [full] = classifier.predict(["hello world"])
+    [without_hello] = classifier.predict(["world"])
+    assert explanation.spans[0].weight == pytest.approx(
+        full["toxic"] - without_hello["toxic"], abs=1e-5
+    )
+
+
+def test_long_texts_are_truncated_and_unknown_categories_rejected(
+    tiny_config: ModelsConfig,
+) -> None:
+    classifier = TextClassifier.load(tiny_config.require("nlp"))
+    explanation = classifier.explain(
+        " ".join(["word"] * 10), max_words=3, batch_size=2
+    )
+    assert len(explanation.spans) == 3 and explanation.truncated is True
+    assert classifier.explain("single").spans[0].end == len("single")
+    with pytest.raises(ValueError, match="unknown category"):
+        classifier.explain("x", category="nope")

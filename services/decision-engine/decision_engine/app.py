@@ -3,7 +3,7 @@
 
 GET /healthz   liveness
 GET /readyz    policy registered, consumer polling, database, decisions topic
-GET /status    decision counters, policy version and hash
+GET /status    decision counters, policy version and hash, fan-out
 """
 
 from collections.abc import Awaitable, Callable
@@ -19,6 +19,7 @@ from sqlalchemy.exc import DBAPIError
 
 from decision_engine.config import AppSettings
 from decision_engine.engine import (
+    ContentStore,
     DecisionEngine,
     DecisionStore,
     PendingStore,
@@ -26,6 +27,7 @@ from decision_engine.engine import (
 )
 from decision_engine.policy import load_policy
 from safestream_common.consumer import ConsumerBackend, create_kafka_consumer
+from safestream_common.fanout import DECISIONS, Broker, RedisBroker
 from safestream_common.kafka import (
     ContractProducer,
     ProducerBackend,
@@ -40,6 +42,7 @@ from safestream_common.worker_app import (
     create_worker_app,
     start_consumer,
 )
+from safestream_db.content import ContentRepository
 from safestream_db.decisions import (
     DecisionRepository,
     PendingRepository,
@@ -61,6 +64,7 @@ class Stores:
     decisions: DecisionStore
     pending: PendingStore
     results: ResultLookup
+    content: ContentStore
     policies: PolicyRegistry
     ping: Callable[[], Awaitable[bool]]
     close: Callable[[], Awaitable[None]]
@@ -73,6 +77,7 @@ def postgres_stores(settings: AppSettings) -> Stores:
         decisions=DecisionRepository(engine),
         pending=PendingRepository(engine),
         results=results,
+        content=ContentRepository(engine),
         policies=PolicyRepository(engine),
         ping=results.ping,
         close=engine.dispose,
@@ -85,6 +90,7 @@ def create_app(
     producer_backend: ProducerBackend | None = None,
     consumer_backend: ConsumerBackend | None = None,
     stores: Stores | None = None,
+    broker: Broker | None = None,
     tracer_provider: TracerProvider | None = None,
     exit_on_crash: bool = False,
 ) -> FastAPI:
@@ -105,8 +111,20 @@ def create_app(
             policy=CONNECT_POLICY,
             retry_on=(KafkaError, OSError),
         )
+        fanout: Broker | None = broker
+        if fanout is None and settings.engine.fanout_enabled:
+            assert settings.redis is not None, "fan-out needs REDIS_*"
+            fanout = RedisBroker.from_settings(settings.redis)
+        channel = (
+            settings.redis.channel(DECISIONS)
+            if settings.redis is not None
+            else f"safestream:{DECISIONS}"
+        )
         engine = DecisionEngine(
             policy=policy,
+            content=store.content,
+            broker=fanout,
+            decisions_channel=channel,
             decisions=store.decisions,
             pending=store.pending,
             results=store.results,
@@ -170,6 +188,8 @@ def create_app(
             await consumer.stop()
             await producer.stop()
             await store.close()
+            if fanout is not None:
+                await fanout.close()
 
         return WorkerRuntime(
             consumer=consumer,

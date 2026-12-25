@@ -4,18 +4,24 @@
 GET /healthz   liveness
 GET /readyz    model loaded, consumer polling, results topic, database
 GET /status    consumer and inference counters, model identity, p95
+POST /v1/explain  internal: per-word highlighting of one text (bearer token),
+                  for the api-gateway's triage view (ADR-0019)
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
+from typing import Annotated
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, status
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.trace import Tracer
+from pydantic import BaseModel, ConfigDict, Field
 
 from nlp_worker.config import AppSettings
-from nlp_worker.model import load_text_predict
+from nlp_worker.model import load_classifier, text_predict
 from safestream_common.consumer import ConsumerBackend
 from safestream_common.inference import Predict, ResultRepository
+from safestream_common.internal_auth import bearer_token_guard
 from safestream_common.kafka import ProducerBackend
 from safestream_common.schemas import ModelRef
 from safestream_common.worker_app import (
@@ -25,6 +31,30 @@ from safestream_common.worker_app import (
 )
 from safestream_db.results import PostgresResultRepository, create_engine
 from safestream_ml.config import ModelSpec, load_models_config
+from safestream_ml.inference.nlp_predictor import TextClassifier
+
+
+class ExplainRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: Annotated[str, Field(min_length=1)]
+    category: (
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")] | None
+    ) = None
+
+
+class Span(BaseModel):
+    start: int
+    end: int
+    weight: float
+
+
+class ExplainResponse(BaseModel):
+    model: ModelRef
+    category: str
+    score: float
+    spans: list[Span]
+    truncated: bool
 
 
 def create_app(
@@ -34,7 +64,7 @@ def create_app(
     consumer_backend: ConsumerBackend | None = None,
     repository: ResultRepository | None = None,
     repository_ping: Callable[[], Awaitable[bool]] | None = None,
-    load: Callable[[ModelSpec], Awaitable[Predict]] = load_text_predict,
+    load: Callable[[ModelSpec], Awaitable[TextClassifier]] = load_classifier,
     tracer_provider: TracerProvider | None = None,
     exit_on_crash: bool = False,
 ) -> FastAPI:
@@ -42,6 +72,12 @@ def create_app(
     spec = load_models_config(settings.worker.models_config_path).require(
         "nlp"
     )
+    model = ModelRef(name=spec.name, version=spec.model_version)
+    w = settings.worker
+    loaded: dict[str, TextClassifier] = {}
+    # One explanation at a time: each is dozens of forward passes and shares
+    # the CPU with the pipeline.
+    explaining = asyncio.Semaphore(1)
 
     async def setup(tracer: Tracer) -> WorkerRuntime:
         if settings.worker.torch_threads:
@@ -63,13 +99,15 @@ def create_app(
                 await engine.dispose()
 
         async def load_model() -> Predict:
-            return await load(spec)
+            classifier = await load(spec)
+            loaded["classifier"] = classifier
+            return text_predict(classifier)
 
         return await inference_runtime(
             service_name=settings.service.service_name,
             worker="nlp",
             accepts="text",
-            model=ModelRef(name=spec.name, version=spec.model_version),
+            model=model,
             load=load_model,
             repository=repo,
             kafka=settings.kafka,
@@ -83,9 +121,66 @@ def create_app(
             consumer_backend=consumer_backend,
         )
 
-    return create_worker_app(
+    app = create_worker_app(
         settings.service,
         setup,
         tracer_provider=tracer_provider,
         exit_on_crash=exit_on_crash,
     )
+
+    @app.post(
+        "/v1/explain",
+        response_model=ExplainResponse,
+        tags=["internal"],
+        dependencies=[bearer_token_guard(w.explain_token)],
+    )
+    async def explain(body: ExplainRequest) -> ExplainResponse:
+        classifier = loaded.get("classifier")
+        if classifier is None:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "model loading"
+            )
+        if len(body.text) > w.explain_max_chars:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                f"texts are limited to {w.explain_max_chars} characters",
+            )
+        if (
+            body.category is not None
+            and body.category not in classifier.categories
+        ):
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                f"unknown category {body.category!r}",
+            )
+        try:
+            await asyncio.wait_for(
+                explaining.acquire(), timeout=w.explain_timeout_s
+            )
+        except TimeoutError as exc:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "busy explaining another item; retry",
+                headers={"Retry-After": "2"},
+            ) from exc
+        try:
+            result = await asyncio.to_thread(
+                classifier.explain,
+                body.text,
+                category=body.category,
+                max_words=w.explain_max_words,
+            )
+        finally:
+            explaining.release()
+        return ExplainResponse(
+            model=model,
+            category=result.category,
+            score=result.score,
+            spans=[
+                Span(start=s.start, end=s.end, weight=s.weight)
+                for s in result.spans
+            ],
+            truncated=result.truncated,
+        )
+
+    return app

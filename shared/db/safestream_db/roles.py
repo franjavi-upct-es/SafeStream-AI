@@ -3,8 +3,9 @@
 
 Services connect as this role, never as the database owner. It may read and
 insert pipeline rows but never update, delete or alter them, so results,
-decisions and policies stay immutable and auditable. The only exception is
-the decision engine's working table, `pending_decisions`.
+decisions, policies, content and reviews stay immutable and auditable. The
+exceptions are the decision engine's working table, `pending_decisions`,
+and revoking an API client (`UPDATE (revoked_at)` on `api_clients`).
 `safestream-db migrate` keeps the role in sync on every run.
 """
 
@@ -19,6 +20,13 @@ APP_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "policy_versions": ("SELECT", "INSERT"),
     "decisions": ("SELECT", "INSERT"),
     "pending_decisions": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "content_events": ("SELECT", "INSERT"),
+    "api_clients": ("SELECT", "INSERT"),
+    "audit_reviews": ("SELECT", "INSERT"),
+}
+# table -> {privilege: columns}: column-level grants on top of the above.
+APP_COLUMN_PRIVILEGES: dict[str, dict[str, tuple[str, ...]]] = {
+    "api_clients": {"UPDATE": ("revoked_at",)},
 }
 TABLE_PRIVILEGES = (
     "SELECT",
@@ -85,6 +93,17 @@ async def grant_table_privileges(
         await conn.execute(
             text(f"REVOKE {', '.join(revoked)} ON {table_ident} FROM {ident}")
         )
+        # Revoking a table privilege also drops column grants of that kind,
+        # so stale column grants never survive a run.
         await conn.execute(
             text(f"GRANT {', '.join(privileges)} ON {table_ident} TO {ident}")
         )
+        for privilege, columns in APP_COLUMN_PRIVILEGES.get(table, {}).items():
+            assert privilege in TABLE_PRIVILEGES
+            column_idents = [await _quote_ident(conn, c) for c in columns]
+            await conn.execute(
+                text(
+                    f"GRANT {privilege} ({', '.join(column_idents)}) "
+                    f"ON {table_ident} TO {ident}"
+                )
+            )

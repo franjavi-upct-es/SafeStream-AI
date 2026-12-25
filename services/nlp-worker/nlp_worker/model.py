@@ -29,7 +29,11 @@ def text_predict(classifier: TextClassifier) -> Predict:
     return predict
 
 
-async def load_text_predict(spec: ModelSpec) -> Predict:
+async def load_classifier(spec: ModelSpec) -> TextClassifier:
     classifier = await asyncio.to_thread(TextClassifier.load, spec)
     await asyncio.to_thread(classifier.warm_up)
-    return text_predict(classifier)
+    return classifier
+
+
+async def load_text_predict(spec: ModelSpec) -> Predict:
+    return text_predict(await load_classifier(spec))

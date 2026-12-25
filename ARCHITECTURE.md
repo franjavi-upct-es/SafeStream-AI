@@ -28,18 +28,22 @@ flowchart LR
   D --> F
   E --> F
   E --> H[(Qdrant)]
-  F -.-> |"content.decisions"| E
+  F -. content.decisions .-> E
   F --> G[(PostgreSQL)]
   F --> I[(Redis Pub/Sub)]
-  F --> J[Audit Service]
-  I --> K[FastAPI WebSocket Gateway]
-  K --> L[React Audit UI]
+  I --> N[API Gateway: REST, WS /ws/stream, reviews]
+  N --> G
+  N -- content.raw / content.audit --> B
+  B -. content.audit .-> E
+  H --> N
+  N -. query embedding / explain .-> E
+  N -. explain .-> C
+  N --> L[React UI behind nginx]
   G --> M[MLOps Analytics]
-  B -.-> |content.ground_truth| M
-  H --> N[API Gateway: semantic search]
-  N -.-> |query embedding| E
+  B -. content.ground_truth .-> M
   O[(MinIO / S3)] --> D
   D --> O
+  N --> O
 ```
 
 ## 3. Recommended Component Configuration
@@ -62,35 +66,46 @@ flowchart LR
   mounted Jigsaw CSV and image directory; uploads images to MinIO before
   publishing `content.raw` and, when the source has labels,
   `content.ground_truth`. Exposes `/healthz`, `/readyz` and `/status`.
-- **api-gateway:** the public API. Phase 3 serves `GET /v1/search` (API keys
-  with scopes; queries embedded by embedding-worker; Qdrant read with the
-  read-only key). Ingestion, decision lookup, audit, metrics and Redis rate
-  limiting follow in Phase 4 (ADR-0016).
+- **api-gateway:** the only public service (ADR-0017). Authenticates API keys
+  stored in `api_clients`, applies Redis rate limits, and serves: ingestion of
+  text and images (`content.raw`, images to `raw-media/api/`), decision lookup
+  and the review queue, content and media for auditors, human reviews (writes
+  `audit_reviews` and publishes `content.audit`, ADR-0018), on-demand NLP
+  highlighting, semantic search (queries embedded by embedding-worker, Qdrant
+  read with the read-only key, ADR-0016), the MLOps summary, and
+  `WS /ws/stream`, fed by the Redis channels. The `audit-service` and
+  `websocket-gateway` of earlier drafts are modules of this service.
 - **nlp-worker:** consumes text events from `content.raw`, scores them with the
   text model in `models.yaml`, stores the result in `model_results` and emits
-  `content.nlp.results`. Skips image events.
+  `content.nlp.results`. Skips image events. Serves the internal
+  `POST /v1/explain` (word-occlusion highlighting, bearer token, one at a time;
+  ADR-0019).
 - **cv-worker:** consumes image events, reads `media_ref` from the raw-media
   bucket (read-only identity, size and pixel limits), scores it with the image
   model in `models.yaml`, stores and emits `content.cv.results`. Skips text.
 - **embedding-worker:** embeds text events with the SentenceTransformers model
   in `models.yaml`, reports the nearest already-sanctioned items as `neighbours`
   on `content.embedding.results`, and upserts the item into Qdrant (the only
-  writer). Follows `content.decisions` to keep each point's verdict current, and
-  serves the internal `POST /v1/embed` for query embedding (ADR-0016).
+  writer). Follows `content.decisions` and `content.audit` to keep each point's
+  verdict current, human overturns included, and serves the internal
+  `POST /v1/embed` for query embedding (ADR-0016, ADR-0018).
 - **decision-engine:** joins NLP/CV/embedding results per content revision
   (state in PostgreSQL), applies `shared/config/policies.yaml` and is the only
   writer of `content.decisions` and the `decisions` table; items with missing
-  results become `review_required` at the timeout (ADR-0015).
-- **audit-service:** stores human review actions and exposes audit evidence.
-- **websocket-gateway:** subscribes to Redis pub/sub or decision topic and
-  pushes live updates.
-- **ui:** triage, semantic search, MLOps dashboards.
+  results become `review_required` at the timeout (ADR-0015). Also stores each
+  content revision in `content_events` for auditors and announces new verdicts
+  on Redis (best effort, ADR-0017).
+- **ui:** React triage, semantic search and MLOps views, served by unprivileged
+  nginx that proxies `/v1` and `/ws` to the api-gateway (same origin, strict
+  CSP; ADR-0019).
 
 Every Python service builds on the shared library `safestream_common`
 (`shared/python/`): environment settings, JSON logging, OpenTelemetry setup,
 contract models, the contract-enforcing Kafka producer, the `ContractConsumer`
 (retries, DLQ, manual commits), the idempotent `InferenceHandler`, and the
-`/healthz`/`/readyz`/`/status` worker shell. Services that touch PostgreSQL use
+`/healthz`/`/readyz`/`/status` worker shell. Redis pub/sub goes through
+`safestream_common.fanout` and internal bearer tokens through
+`safestream_common.internal_auth`. Services that touch PostgreSQL use
 `safestream_db` (`shared/db/`), Qdrant `safestream_vectors` (`shared/vectors/`);
 inference code lives in `safestream_ml` (`ml/`).
 
@@ -113,8 +128,8 @@ agree on every example in `shared/schemas/examples/` (ADR-0011).
 | --------------- | ------------------------------------------------------------------------ | ------------------------------- |
 | `content_event` | `content.raw`                                                            | ingestion-producer, api-gateway |
 | `model_result`  | `content.nlp.results`, `content.cv.results`, `content.embedding.results` | the matching worker             |
-| `decision`      | `content.decisions`                                                      | decision-engine only (ADR-0004) |
-| `audit_event`   | `content.audit`                                                          | audit-service                   |
+| `decision`      | `content.decisions`                                                      | decision-engine only (AD-004)   |
+| `audit_event`   | `content.audit`                                                          | api-gateway (ADR-0018)          |
 | `dlq_envelope`  | `content.dlq`                                                            | any consumer, after retries     |
 | `ground_truth`  | `content.ground_truth`                                                   | ingestion-producer (ADR-0009)   |
 
@@ -209,8 +224,10 @@ The policy is configuration: `shared/config/policies.yaml`, read from
 **PostgreSQL tables:** `content_events`, `model_results`, `decisions`,
 `audit_reviews`, `api_clients`, `model_versions`, `policy_versions`. Each table
 is created by a versioned Alembic migration when its first writer lands; today
-`model_results` (Phase 2) and `policy_versions`, `decisions`,
-`pending_decisions` (Phase 3) exist.
+`model_results` (Phase 2), `policy_versions`, `decisions`, `pending_decisions`
+(Phase 3) and `content_events`, `api_clients`, `audit_reviews` (Phase 4,
+migration `0003`) exist. `model_versions` arrives with the model registry in
+Phase 5.
 
 `model_results`:
 
@@ -232,45 +249,99 @@ is created by a versioned Alembic migration when its first writer lands; today
 `registered_at`. `pending_decisions`: revisions waiting for results, with a
 deadline; the timeout sweeper claims expired rows with `FOR UPDATE SKIP LOCKED`.
 
+`content_events` (one row per content revision, written by decision-engine):
+`idempotency_key` (PK), `event_id`, `content_id`, `content_type`, `source`,
+`text` or `media_ref` (exactly one, matching the type), `metadata`,
+`occurred_at`, `stored_at`. Retention is a deployment policy (ADR-0018).
+
+`api_clients`: `id`, `name` (unique), `key_sha256` (unique; the key itself is
+never stored), `scopes` (`ingest`, `read`, `audit`, `admin`), `role` (`viewer`,
+`auditor`, `supervisor`, `admin`; required with `audit`),
+`rate_limit_per_minute`, `created_at`, `expires_at`, `revoked_at`.
+
+`audit_reviews` (append-only, ADR-0018): `event_id` (PK, the `audit_event` id),
+`decision_event_id` (foreign key to `decisions`), `content_id`, `action`
+(`confirm`, `overturn`, `escalate`), `final_decision` (overturns only),
+`reviewer_id`, `reviewer_role`, `note`, `previous_review_id` (the review it
+follows; unique per decision, so history is linear), `occurred_at`,
+`schema_version`, `created_at`. A decision's review state and verdict in force
+are derived from its latest review and latest overturn.
+
 Access: the `db-migrate` job owns the schema; services connect as a
 least-privilege application role with `SELECT`/`INSERT` only, so stored results,
-decisions and policies are immutable. The one exception is `pending_decisions`
-(work in progress), which it may also update and delete.
+decisions, reviews and policies are immutable. The exceptions are
+`pending_decisions` (work in progress), which it may also update and delete, and
+`api_clients.revoked_at`, the only column it may update.
 
 **Qdrant collection:** `moderated_content_embeddings` (cosine, one point per
 `content_id`) with payload: `content_id`, `idempotency_key`, `category`,
-`decision` (`pending` until decided), `created_at`, `source`, `content_type`,
-`policy_version`, `model_version`. The text itself is never stored there.
-embedding-worker holds the read-write key; readers use Qdrant's read-only key.
-Every query filters on `model_version`.
+`decision` (`pending` until decided; replaced by a human overturn),
+`decision_event_id`, `reviewed`, `review_action`, `created_at`, `source`,
+`content_type`, `policy_version`, `model_version`. Once `reviewed` is set, a
+redelivered machine verdict no longer changes the point. The text itself is
+never stored there. embedding-worker holds the read-write key; readers use
+Qdrant's read-only key. Every query filters on `model_version`.
 
 **MinIO buckets:** `raw-media`, `quarantine`, `exports`.
 
-**Redis:** rate-limit counters, WebSocket fan-out, short-lived decision cache.
+**Redis:** per-client rate-limit counters (one-minute windows), the pub/sub
+channels `<prefix>:decisions` (decision-engine) and `<prefix>:reviews`
+(api-gateway) with `{"type", "v": 1, "data"}` messages, and the explanation
+cache (one day). Nothing in Redis is a system of record.
 
 ## 8. API and Real-Time Interfaces
 
-- `POST /v1/moderate` — synchronous moderation for B2B clients.
-- `POST /v1/ingest` — asynchronous ingestion.
-- `GET /v1/decisions/{content_id}` — decision lookup.
-- `GET /v1/search?q=&limit=&decision=&source=&min_similarity=` — semantic search
-  via Qdrant (scope `read`); returns content ids, similarity, verdict, category,
-  source and policy version, never the content (Phase 3).
-- `GET /v1/metrics/summary` — MLOps summary.
-- `WS /ws/stream` — live decision stream; use `wss://` in production and
-  `VITE_WS_URL` in the UI.
+api-gateway (scope in brackets; `admin` implies every scope):
+
+- `GET /v1/me` — the caller's client name, scopes and role (any key).
+- `POST /v1/ingest` [ingest] — asynchronous text ingestion; 202 with the content
+  event. `POST /v1/ingest/image` [ingest] — multipart image upload (type checked
+  by magic bytes, size capped), stored in `raw-media/api/`.
+- `GET /v1/decisions/{content_id}` [read] — the latest decision with its
+  content, review state and verdict in force.
+- `GET /v1/queue?state=&decision=&limit=&cursor=` [read] — decisions by review
+  state and verdict, newest first, keyset-paginated.
+- `GET /v1/explanations/{decision_event_id}` [read] — word highlights for a text
+  decision (nlp-worker occlusion, cached; ADR-0019).
+- `GET /v1/media/{decision_event_id}` [read] — the image of an image decision,
+  streamed from `raw-media`.
+- `POST /v1/reviews` [audit] — confirm, overturn or escalate a decision with
+  `expected_review_id` (409 with the current decision when stale) and an
+  optional idempotent `review_id`. `GET /v1/reviews?decision_event_id=` [audit]
+  — the review history (ADR-0018).
+- `GET /v1/search?q=&limit=&decision=&source=&min_similarity=` [read] — semantic
+  search via Qdrant; returns content ids, similarity, verdict, category, source
+  and policy version, never the content (ADR-0016).
+- `GET /v1/metrics/summary?window_minutes=` [read] — verdicts, reviews and
+  overturn rate, queue depth, latency per content type, models, policies.
+- `WS /ws/stream` [read] — live `decision` and `review` messages. The key goes
+  in the first frame, the `Origin` must be allowed, at most five connections per
+  key, slow clients are closed (1013). Use `wss://` in production; the UI
+  reaches it through its own origin.
 - `GET /healthz` (liveness) and `GET /readyz` (readiness, 503 with per-check
-  status) — on every service, including workers.
+  status) — on every service, including workers. The gateway's `/status` also
+  reports Redis, Qdrant and the worker endpoints.
+
+`POST /v1/moderate` (synchronous moderation for B2B clients) is planned for
+Phase 5.
 
 Security:
 
-- API keys with scopes: `ingest`, `read`, `audit`, `admin`, sent as `X-API-Key`.
-  Phase 3 configures them as `client:scopes:sha256(key)` entries in
-  `GATEWAY_API_KEYS` (`make api-key`); Phase 4 moves them to `api_clients`.
-- Internal endpoints (embedding-worker `POST /v1/embed`) require a bearer token
-  and are not exposed through the gateway.
-- Auditor RBAC: `viewer`, `auditor`, `supervisor`, `admin`.
-- Redis-backed rate limiting.
+- API keys (`ssk_` + 256 random bits) sent as `X-API-Key`, stored as SHA-256 in
+  `api_clients` with scopes, an optional reviewer role, a per-minute limit, an
+  expiry and revocation; managed with `make api-key`, `make api-keys` and
+  `make api-key-revoke` (ADR-0017).
+- Reviewer roles: `viewer` reads; `auditor` reviews unreviewed items;
+  `supervisor` and `admin` resolve escalations and revisit closed reviews.
+  `review_required` is resolved by an overturn, never confirmed (ADR-0018).
+- Redis rate limits per client, shared by all replicas, with `X-RateLimit-*` and
+  `Retry-After`; fail-open when Redis is down unless
+  `GATEWAY_RATE_LIMIT_FAIL_OPEN=false`.
+- Internal endpoints (embedding-worker `POST /v1/embed`, nlp-worker
+  `POST /v1/explain`) require a bearer token and are not exposed through the
+  gateway.
+- The UI keeps the key in `sessionStorage`, talks to one origin and sends a
+  strict CSP; images are blurred until revealed (ADR-0019).
 - Secrets via environment variables or Docker secrets; never committed.
 - Immutable audit records; retention and PII-redaction policy per deployment.
 
@@ -296,18 +367,18 @@ Profiles: `core`, `ml`, `observability`, `dev`. `.env.example` sets
 `COMPOSE_PROFILES=core,ml`, so a plain `docker compose up` starts the core stack
 and the inference workers.
 
-| Profile         | Services                                                                                                                                                | Status    |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
-| `core`          | `redpanda`, `redpanda-init`, `postgres`, `db-migrate`, `qdrant`, `redis`, `minio`, `minio-init`, `ingestion-producer`, `decision-engine`, `api-gateway` | Phase 1–3 |
-| `dev`           | everything in `core` plus `redpanda-console`                                                                                                            | Phase 1   |
-| `ml`            | `nlp-worker`, `cv-worker`, `embedding-worker`; needs `core`                                                                                             | Phase 2–3 |
-| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`                                                                                    | Phase 5   |
+| Profile         | Services                                                                                                                                                      | Status    |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `core`          | `redpanda`, `redpanda-init`, `postgres`, `db-migrate`, `qdrant`, `redis`, `minio`, `minio-init`, `ingestion-producer`, `decision-engine`, `api-gateway`, `ui` | Phase 1–4 |
+| `dev`           | everything in `core` plus `redpanda-console`                                                                                                                  | Phase 1   |
+| `ml`            | `nlp-worker`, `cv-worker`, `embedding-worker`; needs `core`                                                                                                   | Phase 2–3 |
+| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`                                                                                          | Phase 5   |
 
 Target services: `redpanda`, `postgres`, `qdrant`, `redis`, `minio`,
-`api-gateway`, `ingestion-producer`, `nlp-worker`, `cv-worker`,
-`embedding-worker`, `decision-engine`, `audit-service`, `websocket-gateway`,
-`ui`, and optional `otel-collector`, `prometheus`, `grafana`, `loki`, `tempo`,
-`mlflow`.
+`api-gateway` (which hosts the audit and WebSocket modules, ADR-0017),
+`ingestion-producer`, `nlp-worker`, `cv-worker`, `embedding-worker`,
+`decision-engine`, `ui`, and optional `otel-collector`, `prometheus`, `grafana`,
+`loki`, `tempo`, `mlflow`.
 
 All services must define health checks and resource limits. One-shot init jobs
 converge infrastructure state and are safe to re-run:
@@ -316,8 +387,9 @@ converge infrastructure state and are safe to re-run:
   with partitions, replication and retention from `.env`, raises partition
   counts when configured higher, and disables broker-side topic auto-creation.
 - `minio-init` (`infra/scripts/init-buckets.sh`): creates the buckets in §7 and
-  least-privilege identities: `ingestion-producer` (list and put on `raw-media`)
-  and `cv-worker` (list and get on `raw-media`).
+  least-privilege identities: `ingestion-producer` (list and put on
+  `raw-media`), `cv-worker` (list and get on `raw-media`) and `api-gateway` (get
+  on `raw-media`, put on `raw-media/api/` only).
 - `db-migrate` (`safestream-db migrate`): applies Alembic migrations under an
   advisory lock and maintains the application role and its grants.
 
@@ -378,3 +450,11 @@ Full records live in [`docs/adr/`](docs/adr/README.md).
 - **ADR-0016 (proposed):** Embeddings in Qdrant with a single writer; semantic
   search through an early api-gateway.
   ([ADR-0016](docs/adr/0016-embeddings-and-semantic-search.md))
+- **ADR-0017 (proposed):** The api-gateway is the only public edge: API keys in
+  PostgreSQL, Redis rate limits, live stream over Redis pub/sub.
+  ([ADR-0017](docs/adr/0017-gateway-edge-auth-and-live-stream.md))
+- **ADR-0018 (proposed):** Append-only human reviews with linear history;
+  overturns flow back into Qdrant.
+  ([ADR-0018](docs/adr/0018-human-review-model.md))
+- **ADR-0019 (proposed):** Same-origin React UI, keyboard-first triage,
+  occlusion highlighting. ([ADR-0019](docs/adr/0019-triage-ui.md))

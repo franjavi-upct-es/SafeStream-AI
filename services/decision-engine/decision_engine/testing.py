@@ -13,12 +13,14 @@ from typing import Any
 from uuid import UUID
 
 from safestream_common.schemas import (
+    ContentEvent,
     ContentType,
     Decision,
     ModelResult,
     Worker,
     utcnow,
 )
+from safestream_db.content import StoredContent, content_to_row, row_to_content
 from safestream_db.decisions import PendingItem, PolicyConflict
 
 
@@ -129,3 +131,19 @@ class InMemoryPolicyRegistry:
             return existing, False
         self.rows[version] = (content_sha256, policy)
         return self.rows[version], True
+
+
+class InMemoryContentStore:
+    def __init__(self) -> None:
+        self.rows: dict[str, StoredContent] = {}
+
+    async def save(self, event: ContentEvent) -> bool:
+        if event.idempotency_key in self.rows:
+            return False
+        self.rows[event.idempotency_key] = row_to_content(
+            content_to_row(event)
+        )
+        return True
+
+    async def get(self, idempotency_key: str) -> StoredContent | None:
+        return self.rows.get(idempotency_key)

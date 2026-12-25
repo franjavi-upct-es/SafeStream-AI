@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace import TracerProvider
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from nlp_worker.app import create_app
 from nlp_worker.config import AppSettings, WorkerSettings
@@ -41,6 +41,7 @@ from safestream_ml.testing import JIGSAW_LABELS, write_tiny_models
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+TOKEN = "x" * 32
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +70,11 @@ def settings(models_yaml: Path) -> AppSettings:
             password="x",  # type: ignore[arg-type]
         ),
         topics=TopicSettings(),
-        worker=WorkerSettings(http_port=8080, models_config_path=models_yaml),
+        worker=WorkerSettings(
+            http_port=8080,
+            models_config_path=models_yaml,
+            explain_token=SecretStr(TOKEN),
+        ),
     )
 
 
@@ -82,14 +87,19 @@ def wait_until(predicate: Any, timeout: float = 10.0) -> None:
     raise AssertionError("condition not met in time")
 
 
-def test_worker_settings_require_port_and_models_config() -> None:
-    for name in ("WORKER_HTTP_PORT", "WORKER_MODELS_CONFIG_PATH"):
+def test_worker_settings_require_port_models_config_and_token() -> None:
+    for name in (
+        "WORKER_HTTP_PORT",
+        "WORKER_MODELS_CONFIG_PATH",
+        "WORKER_EXPLAIN_TOKEN",
+    ):
         os.environ.pop(name, None)
     with pytest.raises(ValidationError) as info:
         WorkerSettings()  # type: ignore[call-arg]
     assert {e["loc"][0] for e in info.value.errors()} == {
         "http_port",
         "models_config_path",
+        "explain_token",
     }
 
 
@@ -188,5 +198,74 @@ def test_empty_torch_threads_means_unset(models_yaml: Path) -> None:
         http_port=8080,
         models_config_path=models_yaml,
         torch_threads="",  # type: ignore[arg-type]
+        explain_token=SecretStr(TOKEN),
     )
     assert worker.torch_threads is None
+
+
+def test_explain_highlights_words_behind_a_token(models_yaml: Path) -> None:
+    app = create_app(
+        settings(models_yaml),
+        producer_backend=FakeProducerBackend(),
+        consumer_backend=FakeConsumerBackend(),
+        repository=InMemoryResultRepository(),
+        repository_ping=InMemoryResultRepository().ping,
+        tracer_provider=TracerProvider(),
+    )
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    text = "you are an idiot"
+    with TestClient(app) as client:
+        wait_until(
+            lambda: client.get("/status").json()["phase"] == "consuming"
+        )
+        missing = client.post("/v1/explain", json={"text": text})
+        ok = client.post("/v1/explain", json={"text": text}, headers=auth)
+        chosen = client.post(
+            "/v1/explain",
+            json={"text": text, "category": "insult"},
+            headers=auth,
+        )
+        unknown = client.post(
+            "/v1/explain",
+            json={"text": text, "category": "nope"},
+            headers=auth,
+        )
+        too_long = client.post(
+            "/v1/explain", json={"text": "x" * 2001}, headers=auth
+        )
+    assert missing.status_code == 401
+    assert ok.status_code == 200, ok.json()
+    body = ok.json()
+    assert body["model"] == {"name": "tiny-nlp", "version": "tiny-0"}
+    assert body["category"] in JIGSAW_LABELS
+    assert [text[s["start"] : s["end"]] for s in body["spans"]] == text.split()
+    assert chosen.json()["category"] == "insult"
+    assert unknown.status_code == 422 and too_long.status_code == 422
+
+
+def test_explain_is_unavailable_while_the_model_loads(
+    models_yaml: Path,
+) -> None:
+    import asyncio
+
+    gate = asyncio.Event()
+
+    async def slow(spec: Any) -> Any:
+        await gate.wait()
+
+    app = create_app(
+        settings(models_yaml),
+        producer_backend=FakeProducerBackend(),
+        consumer_backend=FakeConsumerBackend(),
+        repository=InMemoryResultRepository(),
+        repository_ping=InMemoryResultRepository().ping,
+        load=slow,
+        tracer_provider=TracerProvider(),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/explain",
+            json={"text": "hi"},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert response.status_code == 503

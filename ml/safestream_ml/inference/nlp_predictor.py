@@ -1,7 +1,9 @@
 # ml/safestream_ml/inference/nlp_predictor.py
 """Text moderation predictor over any Hugging Face sequence classifier."""
 
+import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -14,6 +16,27 @@ from safestream_ml.inference.labels import (
     to_scores,
 )
 from safestream_ml.loading import resolve, route_library_logs_to_root
+
+_WORD = re.compile(r"\S+")
+
+
+@dataclass(frozen=True, slots=True)
+class Highlight:
+    """A word of the input (character offsets) and how much it raised the
+    explained category's score: positive = pushes towards the category."""
+
+    start: int
+    end: int
+    weight: float
+
+
+@dataclass(frozen=True, slots=True)
+class Explanation:
+    category: str
+    score: float
+    spans: list[Highlight]
+    # Only the first `max_words` words are explained.
+    truncated: bool
 
 
 class TextClassifier:
@@ -60,3 +83,48 @@ class TextClassifier:
         with torch.inference_mode():
             logits = self._model(**encoded).logits
         return to_scores(probabilities(logits, self.spec), self._pairs)
+
+    def explain(
+        self,
+        text: str,
+        *,
+        category: str | None = None,
+        max_words: int = 64,
+        batch_size: int = 32,
+    ) -> Explanation:
+        """Word importance by occlusion (ADR-0019).
+
+        Each word is removed in turn and the text re-scored; its weight is the
+        drop in the explained category's probability. Model-agnostic and
+        exact for what the model actually does, at the cost of one forward
+        pass per word, so it runs on demand for a single item, never in the
+        pipeline. `category` defaults to the highest-scoring one.
+        """
+        [scores] = self.predict([text])
+        if category is None:
+            category = max(scores, key=lambda c: (scores[c], c))
+        elif category not in scores:
+            raise ValueError(f"unknown category {category!r}")
+        baseline = scores[category]
+        words = list(_WORD.finditer(text))
+        explained = words[:max_words]
+        variants = [
+            (text[: w.start()] + text[w.end() :]).strip() or "."
+            for w in explained
+        ]
+        occluded: list[float] = []
+        for start in range(0, len(variants), batch_size):
+            batch = self.predict(variants[start : start + batch_size])
+            occluded.extend(row[category] for row in batch)
+        spans = [
+            Highlight(
+                start=w.start(), end=w.end(), weight=round(baseline - s, 6)
+            )
+            for w, s in zip(explained, occluded, strict=True)
+        ]
+        return Explanation(
+            category=category,
+            score=baseline,
+            spans=spans,
+            truncated=len(words) > len(explained),
+        )

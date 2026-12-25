@@ -7,7 +7,7 @@ version = "0.1.0"
 description = "SafeStream AI decision engine"
 requires-python = ">=3.12"
 dependencies = [
-  "safestream-common",   # consumer, producer, worker shell, contracts
+  "safestream-common[redis]",  # consumer, producer, worker shell, contracts; Redis fan-out
   "safestream-db",       # decisions, pending state, policy registry
   "pyyaml>=6.0,<7",      # policies.yaml parsing
   "uvicorn>=0.32,<1",    # ASGI server for the probes

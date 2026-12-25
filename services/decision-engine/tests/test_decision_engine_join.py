@@ -16,12 +16,14 @@ from decision_engine.engine import (
 )
 from decision_engine.policy import Policy, decide
 from decision_engine.testing import (
+    InMemoryContentStore,
     InMemoryDecisionStore,
     InMemoryPendingStore,
     InMemoryResultLookup,
     ManualClock,
 )
 from safestream_common.config import TopicSettings
+from safestream_common.fanout import InMemoryBroker
 from safestream_common.kafka import ContractProducer
 from safestream_common.schemas import (
     ContentEvent,
@@ -67,8 +69,13 @@ class Harness:
         self.results = InMemoryResultLookup()
         self.backend = FakeProducerBackend()
         self.producer = ContractProducer(self.backend)
+        self.content_store = InMemoryContentStore()
+        self.broker = InMemoryBroker()
         self.engine = DecisionEngine(
             policy=policy(),
+            content=self.content_store,
+            broker=self.broker,
+            decisions_channel="test:decisions",
             decisions=self.decisions,
             pending=self.pending,
             results=self.results,
@@ -404,3 +411,72 @@ def test_matches_detects_a_different_outcome() -> None:
 def test_stats_are_json_friendly() -> None:
     stats: dict[str, Any] = Harness().engine.stats.as_dict()
     assert stats["decided"] == {} and stats["sweeps"] == 0
+
+
+# -- content and live fan-out (Phase 4) ------------------------------------------------
+
+
+async def test_content_is_stored_once_and_announced_with_its_verdict(
+    h: Harness,
+) -> None:
+    event = ContentEvent.new_text("you are an idiot", source="jigsaw")
+    await h.content(event)
+    await h.content(event)  # redelivery
+    assert h.engine.stats.content_stored == 1
+    assert (
+        h.content_store.rows[event.idempotency_key].text == "you are an idiot"
+    )
+
+    await h.result(result_for(event, "nlp", scores={"toxic": 0.9}))
+    await h.result(result_for(event, "embedding"))
+    [(channel, message)] = h.broker.published
+    assert channel == "test:decisions"
+    assert message["type"] == "decision"
+    data = message["data"]
+    assert data["decision"] == "block" and data["source"] == "jigsaw"
+    assert data["preview"] == "you are an idiot"
+    assert data["event_id"] == str(h.published()[0].event_id)
+
+    # Republishing for a redelivered content event is not a new verdict.
+    await h.content(event)
+    assert len(h.broker.published) == 1
+
+
+async def test_verdicts_without_content_are_announced_without_text(
+    h: Harness,
+) -> None:
+    image = ContentEvent.new_image("s3://raw-media/a.png", source="api")
+    await h.result(result_for(image, "cv", scores={"nsfw": 0.1}))
+    [(_, message)] = h.broker.published
+    assert message["data"]["content_type"] == "image"
+    assert (
+        message["data"]["preview"] is None
+        and message["data"]["source"] is None
+    )
+
+
+async def test_a_fanout_outage_never_blocks_a_decision(h: Harness) -> None:
+    h.broker.fail = True
+    event = ContentEvent.new_text("hello", source="api")
+    await h.result(result_for(event, "nlp", scores={"toxic": 0.0}))
+    await h.result(result_for(event, "embedding"))
+    assert len(h.published()) == 1
+    assert h.engine.stats.fanout_failed == 1
+    assert h.engine.stats.fanout_published == 0
+
+
+async def test_the_sweeper_announces_a_recovered_decision(h: Harness) -> None:
+    event = ContentEvent.new_text("hello", source="api")
+    await h.content(event)
+    h.results.add(result_for(event, "nlp", scores={"toxic": 0.0}))
+    h.results.add(result_for(event, "embedding"))
+    h.backend.fail_next = 1_000
+    with pytest.raises(Exception):  # noqa: B017 - any producer failure
+        await h.engine.try_decide(
+            event.idempotency_key, event.content_id, "text", force=False
+        )
+    assert h.broker.published == []
+    h.backend.fail_next = 0
+    h.clock.advance(timedelta(seconds=5))
+    await h.engine.sweep_once()
+    assert len(h.broker.published) == 1

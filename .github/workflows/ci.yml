@@ -84,6 +84,27 @@ jobs:
                     | grep -q "safestream_common/_schemas/content_event.schema.json"
 
     # -----------------------------------------------------------------------
+    # UI: lint, types, unit tests (Vitest + Testing Library), production build.
+    # -----------------------------------------------------------------------
+    ui:
+        name: UI (lint, types, tests, build)
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version-file: ui/.nvmrc
+                  cache: npm
+                  cache-dependency-path: ui/package-lock.json
+
+            - name: Install
+              run: make ui-install
+
+            - name: Lint, type-check, test and build
+              run: make ui-ci
+
+    # -----------------------------------------------------------------------
     # Compose and shell: the stack definition resolves against .env.example
     # and every infra script passes shellcheck.
     # -----------------------------------------------------------------------
@@ -118,7 +139,7 @@ jobs:
     integration:
         name: Integration (core + ml stack)
         runs-on: ubuntu-latest
-        needs: [contracts, python, compose]
+        needs: [contracts, python, ui, compose]
         timeout-minutes: 45
         steps:
             - uses: actions/checkout@v4

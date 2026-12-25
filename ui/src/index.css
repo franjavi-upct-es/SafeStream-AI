@@ -1,0 +1,85 @@
+/* ui/src/index.css */
+@import 'tailwindcss';
+@import '@fontsource/atkinson-hyperlegible-next/400.css';
+@import '@fontsource/atkinson-hyperlegible-next/700.css';
+
+/* One dim theme, tuned for long review sessions: low glare, no pure black or
+   white, and four status colours that keep one meaning everywhere. */
+@theme {
+  --font-sans:
+    'Atkinson Hyperlegible Next', ui-sans-serif, system-ui, sans-serif;
+  --color-canvas: #1c222d;
+  --color-panel: #252c39;
+  --color-raised: #2f3747;
+  --color-line: #3a4355;
+  --color-ink: #e4e8ee;
+  --color-muted: #98a1b0;
+  --color-block: #e5484d;
+  --color-review: #e9a23b;
+  --color-allow: #4ca86a;
+  --color-escalated: #9b8afb;
+  --color-focus: #7cb7ff;
+}
+
+:root {
+  color-scheme: dark;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+}
+
+body {
+  margin: 0;
+  background: var(--color-canvas);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+/* Word highlighting: an underline whose weight and opacity grow with the
+   word's contribution, so the sentence stays readable. */
+.hl {
+  text-decoration-line: underline;
+  text-decoration-color: var(--color-block);
+  text-underline-offset: 0.28em;
+}
+.hl-1 {
+  text-decoration-thickness: 1px;
+  text-decoration-color: color-mix(
+    in srgb,
+    var(--color-block) 45%,
+    transparent
+  );
+}
+.hl-2 {
+  text-decoration-thickness: 2px;
+  text-decoration-color: color-mix(
+    in srgb,
+    var(--color-block) 65%,
+    transparent
+  );
+}
+.hl-3 {
+  text-decoration-thickness: 3px;
+  text-decoration-color: color-mix(
+    in srgb,
+    var(--color-block) 85%,
+    transparent
+  );
+}
+.hl-4 {
+  text-decoration-thickness: 4px;
+  background: color-mix(in srgb, var(--color-block) 14%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

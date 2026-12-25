@@ -9,19 +9,18 @@
                      the same model
 
 Two consumers share one producer: `content.raw` (embed, find neighbours,
-upsert, publish `content.embedding.results`) and `content.decisions`
-(copy each verdict onto its Qdrant point). The worker never publishes
+upsert, publish `content.embedding.results`) and `content.decisions` +
+`content.audit` (copy each verdict, then each human review, onto its Qdrant
+point, so neighbours carry the verdict in force). The worker never publishes
 decisions (rule 4); it only reads them.
 """
 
 import asyncio
 import dataclasses
-import hmac
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import FastAPI, HTTPException, status
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.trace import Tracer
 from pydantic import BaseModel, ConfigDict, Field
@@ -36,10 +35,11 @@ from safestream_common.consumer import (
     create_kafka_consumer,
 )
 from safestream_common.inference import Predict, ResultRepository
+from safestream_common.internal_auth import bearer_token_guard
 from safestream_common.kafka import ContractProducer, ProducerBackend
 from safestream_common.logging import get_logger
 from safestream_common.retry import retry_async
-from safestream_common.schemas import Decision, ModelRef
+from safestream_common.schemas import AuditEvent, Contract, Decision, ModelRef
 from safestream_common.worker_app import (
     CONNECT_POLICY,
     WorkerRuntime,
@@ -147,9 +147,19 @@ def create_app(
         async def follow_decisions(
             producer: ContractProducer,
         ) -> Mapping[str, ContractConsumer[Any]]:
-            async def on_decision(decision: Decision, record: Record) -> None:
-                await store.set_decision(decision)
+            async def on_verdict(
+                event: Decision | AuditEvent, record: Record
+            ) -> None:
+                if isinstance(event, AuditEvent):
+                    await store.apply_review(event)
+                else:
+                    await store.set_decision(event)
 
+            topics = settings.topics
+            inputs: dict[str, type[Contract]] = {
+                topics.decisions: Decision,
+                topics.audit: AuditEvent,
+            }
             follower_settings = settings.consumer.model_copy(
                 update={"group_id": f"{settings.consumer.group_id}.decisions"}
             )
@@ -158,10 +168,10 @@ def create_app(
                 or create_kafka_consumer(
                     settings.kafka,
                     follower_settings,
-                    [settings.topics.decisions],
+                    list(inputs),
                 ),
-                model=Decision,
-                handler=on_decision,
+                model=inputs,
+                handler=on_verdict,
                 producer=producer,
                 topics=settings.topics,
                 service_name=settings.service.service_name,
@@ -210,27 +220,12 @@ def create_app(
         tracer_provider=tracer_provider,
         exit_on_crash=exit_on_crash,
     )
-    bearer = HTTPBearer(auto_error=False)
-    expected = w.embed_token.get_secret_value().encode()
-
-    def authorised(
-        credentials: Annotated[
-            HTTPAuthorizationCredentials | None, Depends(bearer)
-        ],
-    ) -> None:
-        given = (credentials.credentials if credentials else "").encode()
-        if not hmac.compare_digest(given, expected):
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED,
-                "invalid or missing bearer token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
 
     @app.post(
         "/v1/embed",
         response_model=EmbedResponse,
         tags=["internal"],
-        dependencies=[Depends(authorised)],
+        dependencies=[bearer_token_guard(w.embed_token)],
     )
     async def embed(body: EmbedRequest) -> EmbedResponse:
         embedder = loaded.get("embedder")

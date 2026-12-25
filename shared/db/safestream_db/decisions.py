@@ -207,9 +207,8 @@ _CLAIM_EXPIRED = text(
             ORDER BY deadline_at
             LIMIT :limit
               FOR UPDATE SKIP LOCKED)
-    RETURNING (
+    RETURNING
         idempotency_key, content_id, content_type, first_seen_at, deadline_at
-    )
     """
 )
 

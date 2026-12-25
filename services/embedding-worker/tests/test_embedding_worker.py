@@ -26,9 +26,12 @@ from safestream_common.config import (
     TopicSettings,
 )
 from safestream_common.schemas import (
+    AuditEvent,
     ContentEvent,
     Decision,
+    DlqEnvelope,
     ModelResult,
+    Reviewer,
     Thresholds,
     parse,
     utcnow,
@@ -154,7 +157,7 @@ def store() -> VectorStore:
     return VectorStore(AsyncQdrantClient(location=":memory:"), "embeddings")
 
 
-# -- settings -----------------------------------------------------------------
+# -- settings ----------------------------------------------------------------------
 
 
 def test_worker_settings_require_port_models_and_a_long_token() -> None:
@@ -179,7 +182,7 @@ def test_worker_settings_require_port_models_and_a_long_token() -> None:
         )
 
 
-# -- the predict adapter ------------------------------------------------------
+# -- the predict adapter ------------------------------------------------------------
 
 
 async def test_predict_reports_sanctioned_neighbours_and_indexes_the_item(
@@ -258,7 +261,7 @@ async def test_a_decision_stored_before_the_upsert_is_copied_onto_the_point(
     await vectors.close()
 
 
-# -- the service --------------------------------------------------------------
+# -- the service -----------------------------------------------------------------------
 
 
 def test_worker_embeds_follows_decisions_and_serves_embed(
@@ -297,14 +300,30 @@ def test_worker_embeds_follows_decisions_and_serves_embed(
                 == 2
             )
         )
-        follower.batches.append([record_of(decided, topic=TOPICS.decisions)])
+        overturn = AuditEvent(
+            event_id=uuid4(),
+            content_id=text.content_id,
+            decision_event_id=decided.event_id,
+            action="overturn",
+            final_decision="block",
+            reviewer=Reviewer(id="r-1", role="auditor"),
+            occurred_at=utcnow(),
+        )
+        follower.batches.append(
+            [
+                record_of(decided, topic=TOPICS.decisions),
+                record_of(overturn, topic=TOPICS.audit),
+                # Each topic has its own contract.
+                record_of(decided, topic=TOPICS.audit),
+            ]
+        )
         wait_until(
             lambda: (
                 client.get("/status")
                 .json()
                 .get("consumer_decisions", {})
-                .get("handled")
-                == 1
+                .get("received")
+                == 3
             )
         )
         status = client.get("/status").json()
@@ -351,6 +370,9 @@ def test_worker_embeds_follows_decisions_and_serves_embed(
     assert result.worker == "embedding" and result.neighbours == []
     assert result.model.name == "tiny-embedding"
     assert producer.on(TOPICS.decisions) == []  # rule 4
+    assert status["consumer_decisions"]["handled"] == 2
+    [dead] = [parse(DlqEnvelope, m["value"]) for m in producer.on(TOPICS.dlq)]
+    assert dead.error.type == "unexpected_schema"
 
     assert unauthorised.status_code == 401 and wrong.status_code == 401
     assert ok.status_code == 200

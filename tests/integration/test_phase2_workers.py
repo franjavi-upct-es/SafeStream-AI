@@ -7,7 +7,8 @@ Checks:
   * both workers are ready (model loaded, consumer polling, DB, storage);
   * text events get nlp results, image events get cv results, in Postgres
     and on the results topics, all schema-valid;
-  * nothing is ever written to content.decisions (rule 4);
+  * (rule 4, only decision-engine publishes verdicts, is checked in
+    test_phase3_decisions.py now that verdicts exist);
   * a malformed message is dead-lettered by both workers, bytes intact;
   * a redelivered event is not scored twice (idempotency);
   * p95 latency is measured for both workers.
@@ -15,44 +16,22 @@ Checks:
 
 import asyncio
 import base64
-import json
-import os
-import time
-import urllib.error
-import urllib.request
 import uuid
-from typing import Any
 
 import pytest
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from aiokafka import AIOKafkaProducer
+from stack import TOPICS, env, get_json, kafka, query, read_topic, wait_for
 
-from safestream_common.config import TopicSettings
 from safestream_common.schemas import (
     ContentEvent,
     DlqEnvelope,
     ModelResult,
     parse,
 )
-from safestream_db.settings import DatabaseSettings
 
 pytestmark = pytest.mark.integration
 
-TOPICS = TopicSettings()
 SAMPLE = 30
-WAIT_S = 180.0
-
-
-def env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        pytest.skip(f"{name} is not set; run through `make smoke`")
-    return value
-
-
-def kafka() -> str:
-    return f"{env('REDPANDA_EXTERNAL_ADVERTISED_HOST')}:{env('REDPANDA_KAFKA_HOST_PORT')}"
 
 
 def worker_url(name: str) -> str:
@@ -62,70 +41,6 @@ def worker_url(name: str) -> str:
         else "CV_WORKER_HTTP_HOST_PORT"
     )
     return f"http://{env('HOST_BIND_ADDRESS')}:{port}"
-
-
-def get_json(url: str) -> tuple[int, Any]:
-    try:
-        with urllib.request.urlopen(url, timeout=10) as response:
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read() or b"null")
-
-
-def database() -> DatabaseSettings:
-    return DatabaseSettings(
-        host=env("HOST_BIND_ADDRESS"),
-        port=int(env("POSTGRES_HOST_PORT")),
-        db=env("POSTGRES_DB"),
-        user=env("POSTGRES_USER"),
-        password=env("POSTGRES_PASSWORD"),  # type: ignore[arg-type]
-    )
-
-
-async def query(sql: str, **params: Any) -> list[dict[str, Any]]:
-    engine = create_async_engine(database().url())
-    try:
-        async with engine.connect() as conn:
-            rows = (await conn.execute(text(sql), params)).mappings().all()
-            return [dict(r) for r in rows]
-    finally:
-        await engine.dispose()
-
-
-async def read_topic(topic: str, want: int, timeout_s: float) -> list[Any]:
-    consumer = AIOKafkaConsumer(
-        topic,
-        bootstrap_servers=kafka(),
-        group_id=f"it-{uuid.uuid4()}",
-        auto_offset_reset="earliest",
-        enable_auto_commit=False,
-    )
-    await consumer.start()
-    records: list[Any] = []
-    try:
-        deadline = time.monotonic() + timeout_s
-        while len(records) < want and time.monotonic() < deadline:
-            batch = await consumer.getmany(timeout_ms=1000)
-            for part in batch.values():
-                records.extend(part)
-    finally:
-        await consumer.stop()
-    return records
-
-
-def wait_for(
-    predicate: Any, timeout_s: float = WAIT_S, every_s: float = 2.0
-) -> Any:
-    deadline = time.monotonic() + timeout_s
-    last = None
-    while time.monotonic() < deadline:
-        last = predicate()
-        if last:
-            return last
-        time.sleep(every_s)
-    raise AssertionError(
-        f"condition not met within {timeout_s}s (last: {last!r})"
-    )
 
 
 @pytest.fixture(scope="module")
@@ -166,7 +81,8 @@ def test_every_sampled_event_gets_a_result_from_the_right_worker(
         rows = asyncio.run(
             query(
                 "SELECT idempotency_key, worker FROM model_results"
-                " WHERE idempotency_key = ANY(CAST(:keys AS text[]))",
+                " WHERE idempotency_key = ANY(:keys)"
+                " AND worker IN ('nlp', 'cv')",
                 keys=[k for k, _ in expected],
             )
         )
@@ -194,29 +110,6 @@ def test_results_topics_carry_valid_results(worker: str, topic: str) -> None:
         assert result.scores and all(
             0 <= v <= 1 for v in result.scores.values()
         )
-
-
-def test_no_worker_publishes_verdicts() -> None:
-    async def end_offsets() -> dict[TopicPartition, int]:
-        consumer = AIOKafkaConsumer(bootstrap_servers=kafka())
-        await consumer.start()
-        try:
-            partitions = (
-                consumer.partitions_for_topic(TOPICS.decisions) or set()
-            )
-            if not partitions:
-                await consumer.topics()  # refresh metadata
-                partitions = (
-                    consumer.partitions_for_topic(TOPICS.decisions) or set()
-                )
-            tps = [TopicPartition(TOPICS.decisions, p) for p in partitions]
-            return await consumer.end_offsets(tps)
-        finally:
-            await consumer.stop()
-
-    offsets = asyncio.run(end_offsets())
-    assert offsets, "content.decisions does not exist"
-    assert sum(offsets.values()) == 0
 
 
 def test_malformed_messages_are_dead_lettered_by_both_workers() -> None:

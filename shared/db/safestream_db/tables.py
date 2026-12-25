@@ -9,14 +9,16 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Index,
+    Integer,
     MetaData,
     String,
     Table,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 
 # Deterministic constraint names, so migrations can reference them.
 metadata = MetaData(
@@ -151,4 +153,147 @@ pending_decisions = Table(
     Column("deadline_at", DateTime(timezone=True), nullable=False),
     CheckConstraint("content_type IN ('text', 'image')", name="content_type"),
     Index("ix_pending_decisions_deadline_at", "deadline_at"),
+)
+
+
+# The content itself, as received on content.raw, so auditors can read what
+# they judge (ADR-0018). Written by decision-engine, which already consumes
+# content.raw. Insert-only; retention is a deployment policy (Phase 5 job).
+content_events = Table(
+    "content_events",
+    metadata,
+    Column("idempotency_key", Text, primary_key=True),
+    Column("event_id", UUID(as_uuid=True), nullable=False),
+    Column("content_id", UUID(as_uuid=True), nullable=False),
+    Column("content_type", String(16), nullable=False),
+    Column("source", String(64), nullable=False),
+    Column("text", Text, nullable=True),
+    Column("media_ref", Text, nullable=True),
+    Column("metadata", JSONB, nullable=False),
+    Column("occurred_at", DateTime(timezone=True), nullable=False),
+    Column(
+        "stored_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    CheckConstraint("content_type IN ('text', 'image')", name="content_type"),
+    CheckConstraint(
+        "(content_type = 'text' AND text IS NOT NULL AND media_ref IS NULL)"
+        " OR (content_type = 'image' AND media_ref IS NOT NULL AND text IS NULL)",
+        name="payload_matches_type",
+    ),
+    Index("ix_content_events_content_id", "content_id"),
+)
+
+# API clients of the gateway (ADR-0017). Keys are stored as SHA-256 only.
+# A client with a `role` is a person (an auditor using the UI); one without is
+# a service. Revocation is the only change allowed after creation: the
+# application role may UPDATE `revoked_at` and nothing else.
+api_clients = Table(
+    "api_clients",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("name", String(64), nullable=False),
+    Column("key_sha256", String(64), nullable=False),
+    Column("scopes", ARRAY(Text), nullable=False),
+    Column("role", String(16), nullable=True),
+    Column("rate_limit_per_minute", Integer, nullable=False),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    Column("expires_at", DateTime(timezone=True), nullable=True),
+    Column("revoked_at", DateTime(timezone=True), nullable=True),
+    UniqueConstraint("name", name="uq_api_clients_name"),
+    UniqueConstraint("key_sha256", name="uq_api_clients_key_sha256"),
+    CheckConstraint("key_sha256 ~ '^[0-9a-f]{64}$'", name="sha256_hex"),
+    CheckConstraint("name ~ '^[a-z][a-z0-9_-]{0,63}$'", name="name_format"),
+    CheckConstraint(
+        "cardinality(scopes) > 0 AND scopes <@ "
+        "ARRAY['ingest', 'read', 'audit', 'admin']::text[]",
+        name="scopes",
+    ),
+    CheckConstraint(
+        "role IS NULL OR role IN ('viewer', 'auditor', 'supervisor', 'admin')",
+        name="role",
+    ),
+    # Reviews carry a person's role; services never review.
+    CheckConstraint(
+        "NOT ('audit' = ANY(scopes))"
+        " OR COALESCE(role IN ('auditor', 'supervisor', 'admin'), false)",
+        name="audit_needs_reviewer_role",
+    ),
+    CheckConstraint(
+        "rate_limit_per_minute BETWEEN 1 AND 100000", name="rate_limit"
+    ),
+)
+
+# Human reviews of decisions (the `audit_event` contract, plus the review it
+# follows). Append-only: a correction is a new review. History per decision
+# is linear: each review names the one it follows (`previous_review_id`),
+# and the unique constraints let only one review follow any given state, so
+# two auditors acting on the same item cannot both win (ADR-0018).
+audit_reviews = Table(
+    "audit_reviews",
+    metadata,
+    Column("event_id", UUID(as_uuid=True), primary_key=True),
+    Column("content_id", UUID(as_uuid=True), nullable=False),
+    Column(
+        "decision_event_id",
+        UUID(as_uuid=True),
+        ForeignKey("decisions.event_id"),
+        nullable=False,
+    ),
+    Column(
+        "previous_review_id",
+        UUID(as_uuid=True),
+        ForeignKey("audit_reviews.event_id"),
+        nullable=True,
+    ),
+    Column("action", String(16), nullable=False),
+    Column("final_decision", String(32), nullable=True),
+    Column("reviewer_id", String(128), nullable=False),
+    Column("reviewer_role", String(16), nullable=False),
+    Column("note", Text, nullable=True),
+    Column("occurred_at", DateTime(timezone=True), nullable=False),
+    Column("schema_version", String(16), nullable=False),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    UniqueConstraint(
+        "decision_event_id",
+        "previous_review_id",
+        name="uq_audit_reviews_follows",
+    ),
+    CheckConstraint(
+        "action IN ('confirm', 'overturn', 'escalate')", name="action"
+    ),
+    CheckConstraint(
+        "(action = 'overturn') = (final_decision IS NOT NULL)",
+        name="overturn_has_final_decision",
+    ),
+    CheckConstraint(
+        "final_decision IS NULL OR final_decision IN "
+        "('allow', 'review_required', 'block')",
+        name="final_decision",
+    ),
+    CheckConstraint(
+        "reviewer_role IN ('viewer', 'auditor', 'supervisor', 'admin')",
+        name="reviewer_role",
+    ),
+    Index(
+        "ix_audit_reviews_first_review",
+        "decision_event_id",
+        unique=True,
+        postgresql_where=text("previous_review_id IS NULL"),
+    ),
+    Index(
+        "ix_audit_reviews_decision_created", "decision_event_id", "created_at"
+    ),
 )

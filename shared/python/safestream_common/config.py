@@ -144,6 +144,29 @@ class QdrantSettings(BaseSettings):
     timeout_s: float = Field(default=10.0, gt=0)
 
 
+class RedisSettings(BaseSettings):
+    """Redis: rate-limit counters and pub/sub fan-out (ADR-0005).
+
+    Holds no system-of-record data; a password is always required.
+    """
+
+    model_config = SettingsConfigDict(**_BASE_CONFIG, env_prefix="REDIS_")
+
+    host: str = Field(min_length=1)
+    port: int = Field(ge=1, le=65535)
+    password: SecretStr
+    db: int = Field(default=0, ge=0, le=15)
+    tls: bool = False
+    # Channels are `<prefix>:<name>`, so several stacks can share a server
+    channel_prefix: str = Field(
+        default="safestream", pattern=r"^[a-z0-9_.-]{1,32}$"
+    )
+    timeout_s: float = Field(default=2.0, gt=0, le=30)
+
+    def channel(self, name: str) -> str:
+        return f"{self.channel_prefix}:{name}"
+
+
 class TopicSettings(BaseSettings):
     """Topic names (ARCHITECTURE.md section 5). Override with TOPIC_<NAME>."""
 

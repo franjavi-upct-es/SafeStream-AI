@@ -21,7 +21,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-s3 = ["boto3>=1.35,<2"]  # object storage client (safestream_common.s3)
+s3 = ["boto3>=1.35,<2"]     # object storage client (safestream_common.s3)
+redis = ["redis>=8.1,<9"]   # pub/sub fan-out and counters (safestream_common.fanout)
 
 [build-system]
 requires = ["hatchling>=1.25"]

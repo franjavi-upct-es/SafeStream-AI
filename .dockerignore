@@ -14,7 +14,7 @@
 !.env.example
 /data
 /datasets
-dist
+**/dist
 **/node_modules
 **/*.tsbuildinfo
 docs

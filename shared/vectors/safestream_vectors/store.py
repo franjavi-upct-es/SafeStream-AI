@@ -7,7 +7,12 @@ itself, only what search and the decision policy filter on:
 
     content_id, idempotency_key, source, content_type, created_at,
     decision ("pending" until content.decisions says otherwise), category,
-    policy_version, model_version
+    policy_version, model_version, decision_event_id, reviewed, review_action
+
+`decision` is the verdict in force: the machine verdict, replaced by a human
+reviewer's `final_decision` when one overturns it (content.audit). Once a
+point is reviewed (confirmed or overturned) a redelivered machine verdict no
+longer changes it, so neighbours reflect human judgement (ADR-0018).
 
 Only embedding-worker writes (read-write key). Readers such as the
 api-gateway connect with Qdrant's read-only key, so a bug there cannot
@@ -27,6 +32,7 @@ from qdrant_client import AsyncQdrantClient, models
 from safestream_common.config import QdrantSettings
 from safestream_common.logging import get_logger
 from safestream_common.schemas import (
+    AuditEvent,
     ContentEvent,
     Decision,
     DecisionValue,
@@ -40,6 +46,7 @@ StoredDecision = DecisionValue | Literal["pending"]
 SANCTIONED: tuple[DecisionValue, ...] = ("block", "review_required")
 _KEYWORD_FIELDS = (
     "idempotency_key",
+    "decision_event_id",
     "source",
     "content_type",
     "decision",
@@ -69,7 +76,7 @@ def create_client(settings: QdrantSettings) -> AsyncQdrantClient:
         url=settings.url,
         api_key=settings.api_key.get_secret_value(),
         timeout=int(settings.timeout_s),
-        # The URL decides http/https; on API key over plain HTTP is only
+        # The URL decides http/https; an API key over plain HTTP is only
         # acceptable on the private Compose network (ARCHITECTURE.md section 10).
         https=settings.url.startswith("https://"),
         check_compatibility=False,
@@ -112,7 +119,7 @@ class VectorStore:
                 )
                 created = True
             except Exception:
-                # Another replica may have won the race; verify below
+                # Another replica may have won the race; verify below.
                 if not await self._client.collection_exists(self.collection):
                     raise
         info = await self._client.get_collection(self.collection)
@@ -199,11 +206,17 @@ class VectorStore:
                 "decision": PENDING,
                 "category": None,
                 "policy_version": None,
+                "decision_event_id": None,
+                "reviewed": False,
+                "review_action": None,
             }
         return {
             "decision": decision.decision,
             "category": decision.category,
             "policy_version": decision.policy_version,
+            "decision_event_id": str(decision.event_id),
+            "reviewed": False,
+            "review_action": None,
         }
 
     async def set_decision(self, decision: Decision) -> None:
@@ -219,6 +232,41 @@ class VectorStore:
                         key="idempotency_key",
                         match=models.MatchValue(
                             value=decision.idempotency_key
+                        ),
+                    ),
+                ],
+                # A human review is final: a redelivered verdict never undoes it.
+                must_not=[
+                    models.FieldCondition(
+                        key="reviewed", match=models.MatchValue(value=True)
+                    )
+                ],
+            ),
+            wait=True,
+        )
+
+    async def apply_review(self, review: AuditEvent) -> None:
+        """Record a human review on the point of the decision it reviews.
+
+        `overturn` replaces the verdict in force; `confirm` marks it reviewed;
+        `escalate` only notes the action. A no-op when the point holds
+        another decision (another revision) or does not exist.
+        """
+        payload: dict[str, Any] = {"review_action": review.action}
+        if review.action in ("confirm", "overturn"):
+            payload["reviewed"] = True
+        if review.action == "overturn":
+            payload["decision"] = review.final_decision
+        await self._client.set_payload(
+            self.collection,
+            payload=payload,
+            points=models.Filter(
+                must=[
+                    models.HasIdCondition(has_id=[str(review.content_id)]),
+                    models.FieldCondition(
+                        key="decision_event_id",
+                        match=models.MatchValue(
+                            value=str(review.decision_event_id)
                         ),
                     ),
                 ]

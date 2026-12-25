@@ -1,37 +1,64 @@
 # services/api-gateway/api_gateway/auth.py
-"""Static API keys with scopes (ARCHITECTURE.md section 8, ADR-0016).
+"""API keys, scopes and reviewer roles (ARCHITECTURE.md section 8, ADR-0017).
 
-Keys are never stored, only their SHA-256: the environment carries entries
+Clients live in the `api_clients` table; only the SHA-256 of each key is
+stored. Keys are random 256-bit tokens (`make api-key`), so a fast hash is
+enough: there is nothing to brute-force that a slow hash would protect.
+Clients send the key in the `X-API-Key` header (REST) or in the first
+WebSocket message.
 
-    <client name>:<scope>[+<scope>...]:<sha256 hex of the key>
-
-separated by commas, e.g. `ui:read:9f86d0...,ops:read+admin:2c26b4...`.
-Clients send the key in the `X-API-Key` header. Keys are random 256-bit
-tokens (`python -m api_gateway.keys`), so a fast hash is enough: there is
-nothing to brute-force that a slow hash would protect.
-
-A database-backed `api_clients` table with rotation replaces this in Phase 4.
+Scopes say what a client may call: `ingest`, `read`, `audit`, `admin`
+(`admin` implies every scope). A client with a role is a person using the
+UI; the role decides which reviews they may make (api_gateway.reviews).
 """
 
 import hashlib
-import hmac
-import re
 import secrets
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Literal, Protocol, get_args
+from uuid import UUID
+
+from safestream_common.schemas import utcnow
+from safestream_db.clients import ApiClientRecord
 
 Scope = Literal["ingest", "read", "audit", "admin"]
+Role = Literal["viewer", "auditor", "supervisor", "admin"]
 SCOPES: frozenset[str] = frozenset(get_args(Scope))
-_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
-_HASH = re.compile(r"^[0-9a-f]{64}$")
+ROLES: frozenset[str] = frozenset(get_args(Role))
 KEY_PREFIX = "ssk_"
+MAX_KEY_CHARS = 256
 
 
 @dataclass(frozen=True, slots=True)
-class ApiClient:
+class Principal:
+    """An authenticated caller."""
+
+    id: UUID
     name: str
     scopes: frozenset[str]
-    key_sha256: str
+    role: str | None
+    rate_limit_per_minute: int
+
+    def allows(self, scope: Scope) -> bool:
+        return scope in self.scopes or "admin" in self.scopes
+
+    @classmethod
+    def of(cls, record: ApiClientRecord) -> "Principal":
+        return cls(
+            id=record.id,
+            name=record.name,
+            scopes=record.scopes,
+            role=record.role,
+            rate_limit_per_minute=record.rate_limit_per_minute,
+        )
+
+
+class ClientLookup(Protocol):
+    async def find_by_hash(
+        self, key_sha256: str
+    ) -> ApiClientRecord | None: ...
 
 
 def hash_key(key: str) -> str:
@@ -42,56 +69,41 @@ def new_key() -> str:
     return KEY_PREFIX + secrets.token_urlsafe(32)
 
 
-def parse_clients(raw: str) -> tuple[ApiClient, ...]:
-    clients: list[ApiClient] = []
-    for position, entry in enumerate(e.strip() for e in raw.split(",")):
-        if not entry:
-            continue
-        parts = entry.split(":")
-        if len(parts) != 3:
-            raise ValueError(
-                f"API key entry {position}: expected name:scopes:sha256"
-            )
-        name, scopes_raw, digest = parts
-        scopes = frozenset(s for s in scopes_raw.split("+") if s)
-        if not _NAME.match(name):
-            raise ValueError(
-                f"API key entry {position}: invalid client name {name!r}"
-            )
-        if not scopes or not scopes <= SCOPES:
-            raise ValueError(
-                f"API key entry {name!r}: scopes must be among {sorted(SCOPES)}"
-            )
-        if not _HASH.match(digest):
-            raise ValueError(
-                f"API key entry {name!r}: expected a lowercase sha256 hex"
-            )
-        clients.append(ApiClient(name=name, scopes=scopes, key_sha256=digest))
-    names = [c.name for c in clients]
-    if len(set(names)) != len(names):
-        raise ValueError("API key client names must be unique")
-    digests = [c.key_sha256 for c in clients]
-    if len(set(digests)) != len(digests):
-        raise ValueError("each API key must belong to exactly one client")
-    return tuple(clients)
+class Authenticator:
+    """Resolve API keys to principals, with a short positive/negative cache.
 
+    The cache bounds database load per key and per bad key; its TTL is also
+    the longest time a revoked or expired key keeps working.
+    """
 
-class KeyRing:
-    def __init__(self, clients: tuple[ApiClient, ...]) -> None:
+    def __init__(
+        self,
+        clients: ClientLookup,
+        *,
+        ttl_s: float,
+        max_entries: int = 10_000,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._clients = clients
+        self._ttl_s = ttl_s
+        self._max_entries = max_entries
+        self._clock = clock
+        self._cache: dict[str, tuple[float, ApiClientRecord | None]] = {}
 
-    def __len__(self) -> int:
-        return len(self._clients)
-
-    def authenticate(self, key: str | None) -> ApiClient | None:
-        """The client owning `key`, or None. Compares every entry in
-        constant time so timing does not reveal how many keys exist or
-        which one nearly matched."""
-        if not key:
+    async def authenticate(self, key: str | None) -> Principal | None:
+        if not key or len(key) > MAX_KEY_CHARS:
             return None
-        digest = hash_key(key).encode()
-        found: ApiClient | None = None
-        for client in self._clients:
-            if hmac.compare_digest(digest, client.key_sha256.encode()):
-                found = client
-        return found
+        digest = hash_key(key)
+        now = self._clock()
+        cached = self._cache.get(digest)
+        if cached is not None and cached[0] > now:
+            record = cached[1]
+        else:
+            record = await self._clients.find_by_hash(digest)
+            if self._ttl_s > 0:
+                if len(self._cache) >= self._max_entries:
+                    self._cache.clear()
+                self._cache[digest] = (now + self._ttl_s, record)
+        if record is None or not record.active(utcnow()):
+            return None
+        return Principal.of(record)
