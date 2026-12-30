@@ -68,6 +68,11 @@ image-check: env-check ## Verify built images contain the checked-out code
 up: env-check ## Start COMPOSE_PROFILES (core by default) and wait until healthy
 	docker compose up --detach --build --wait --wait-timeout 300
 
+.PHONY: observability
+observability: env-check ## Everything plus Grafana, Prometheus, Loki, Tempo, MLflow
+	COMPOSE_PROFILES=core,ml,observability OTEL_ENABLED=true \
+	  docker compose up --detach --build --wait --wait-timeout 600
+
 # `down` only acts on active profiles; "*" covers dev/ml/observability too.
 .PHONY: down
 down: ## Stop every profile of the stack (keeps volumes)
@@ -130,3 +135,23 @@ ui-dev: env-check ## Vite dev server proxying to the running gateway
 .PHONY: models-tiny
 models-tiny: ## Tiny random models + data/models/models.yaml (tests and CI only)
 	$(UV) run python -m safestream_ml.testing data/models --container-root /models
+
+# The registry runs in the `observability` profile. Registering and promoting
+# never deploy: serving a model means editing shared/config/models.yaml.
+MLFLOW_ENV = set -a && . ./.env && set +a && \
+  export MLFLOW_TRACKING_URI="http://$${HOST_BIND_ADDRESS}:$${MLFLOW_HOST_PORT}" &&
+
+.PHONY: model-register
+model-register: env-check ## Upload a fine-tuned model: make model-register WORKER=nlp DIR=data/models/nlp-v2
+	@test -n "$(WORKER)" && test -n "$(DIR)" || { echo "usage: make model-register WORKER=nlp|cv DIR=<model directory>" >&2; exit 1; }
+	$(MLFLOW_ENV) $(UV) run python -m safestream_ml.registry register --worker "$(WORKER)" --model-dir "$(DIR)"
+
+.PHONY: model-promote
+model-promote: env-check ## Check the gates and set the champion: make model-promote WORKER=nlp VERSION=2
+	@test -n "$(WORKER)" && test -n "$(VERSION)" || { echo "usage: make model-promote WORKER=nlp|cv VERSION=<n>" >&2; exit 1; }
+	$(MLFLOW_ENV) $(UV) run python -m safestream_ml.registry promote --worker "$(WORKER)" --version "$(VERSION)"
+
+.PHONY: model-list
+model-list: env-check ## Registered versions: make model-list WORKER=nlp
+	@test -n "$(WORKER)" || { echo "usage: make model-list WORKER=nlp|cv" >&2; exit 1; }
+	$(MLFLOW_ENV) $(UV) run python -m safestream_ml.registry list --worker "$(WORKER)"

@@ -20,7 +20,15 @@ import uuid
 
 import pytest
 from aiokafka import AIOKafkaProducer
-from stack import TOPICS, env, get_json, kafka, query, read_topic, wait_for
+from stack import (
+    TOPICS,
+    env,
+    get_json,
+    kafka_login,
+    query,
+    read_topic,
+    wait_for,
+)
 
 from safestream_common.schemas import (
     ContentEvent,
@@ -116,12 +124,10 @@ def test_malformed_messages_are_dead_lettered_by_both_workers() -> None:
     marker = f"not-json-{uuid.uuid4()}".encode()
 
     async def produce() -> None:
-        producer = AIOKafkaProducer(bootstrap_servers=kafka())
+        producer = AIOKafkaProducer(**kafka_login())
         await producer.start()
         try:
-            await producer.send_and_wait(
-                TOPICS.raw, value=marker, key=b"probe"
-            )
+            await producer.send_and_wait(TOPICS.raw, value=marker, key=b"probe")
         finally:
             await producer.stop()
 
@@ -157,7 +163,7 @@ def test_redelivered_event_is_not_scored_twice(
     ]
 
     async def republish() -> None:
-        producer = AIOKafkaProducer(bootstrap_servers=kafka())
+        producer = AIOKafkaProducer(**kafka_login())
         await producer.start()
         try:
             await producer.send_and_wait(

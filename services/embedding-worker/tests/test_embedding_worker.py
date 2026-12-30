@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -42,6 +42,7 @@ from safestream_common.testing import (
     InMemoryResultRepository,
     record_of,
 )
+from safestream_db.audit import ReviewOutcome
 from safestream_db.settings import DatabaseSettings
 from safestream_ml.config import load_models_config
 from safestream_ml.inference.embedding_predictor import TextEmbedder
@@ -74,6 +75,14 @@ def embedder(models_yaml: Path) -> TextEmbedder:
     return TextEmbedder.load(
         load_models_config(models_yaml).require("embedding")
     )
+
+
+class DictReviews:
+    def __init__(self) -> None:
+        self.rows: dict[UUID, list[ReviewOutcome]] = {}
+
+    async def of(self, decision_event_id: UUID) -> list[ReviewOutcome]:
+        return self.rows.get(decision_event_id, [])
 
 
 class DictDecisions:
@@ -131,9 +140,7 @@ def settings(models_yaml: Path) -> AppSettings:
             user="x",
             password="x",  # type: ignore[arg-type]
         ),
-        qdrant=QdrantSettings(
-            url="http://unused:6333", api_key=SecretStr("k")
-        ),
+        qdrant=QdrantSettings(url="http://unused:6333", api_key=SecretStr("k")),
         topics=TOPICS,
         worker=WorkerSettings(
             http_port=8080,
@@ -195,6 +202,7 @@ async def test_predict_reports_sanctioned_neighbours_and_indexes_the_item(
         embedder,
         vectors,
         decisions,
+        DictReviews(),
         model_version="tiny-0",
         neighbours_limit=5,
         min_similarity=0.5,
@@ -213,9 +221,7 @@ async def test_predict_reports_sanctioned_neighbours_and_indexes_the_item(
     assert match.similarity == pytest.approx(1.0, abs=1e-5)
 
     hits = await vectors.search(
-        embedder.embed(["you are an idiot"])[0],
-        model_version="tiny-0",
-        limit=5,
+        embedder.embed(["you are an idiot"])[0], model_version="tiny-0", limit=5
     )
     assert {h.content_id for h in hits} == {
         original.content_id,
@@ -237,6 +243,7 @@ async def test_a_decision_stored_before_the_upsert_is_copied_onto_the_point(
         embedder,
         vectors,
         decisions,
+        DictReviews(),
         model_version="tiny-0",
         neighbours_limit=5,
         min_similarity=0.5,
@@ -287,16 +294,14 @@ def test_worker_embeds_follows_decisions_and_serves_embed(
         repository=repo,
         repository_ping=repo.ping,
         decision_lookup=DictDecisions(),
+        review_lookup=DictReviews(),
         vector_store=vectors,
         tracer_provider=TracerProvider(),
     )
     with TestClient(app) as client:
         wait_until(
             lambda: (
-                client.get("/status")
-                .json()
-                .get("consumer", {})
-                .get("received")
+                client.get("/status").json().get("consumer", {}).get("received")
                 == 2
             )
         )
@@ -403,6 +408,7 @@ def test_embed_is_unavailable_until_the_model_is_loaded(
         repository=InMemoryResultRepository(),
         repository_ping=InMemoryResultRepository().ping,
         decision_lookup=DictDecisions(),
+        review_lookup=DictReviews(),
         vector_store=store(),
         load=slow_load,
         tracer_provider=TracerProvider(),
@@ -416,3 +422,37 @@ def test_embed_is_unavailable_until_the_model_is_loaded(
         ready = client.get("/readyz")
     assert response.status_code == 503
     assert ready.status_code == 503
+
+
+async def test_reviews_made_before_the_embedding_are_not_lost(
+    embedder: TextEmbedder,
+) -> None:
+    """The verdict timed out, a person reviewed it, then the embedding came.
+    The follower had no point to update, so the upsert must catch up."""
+    vectors = store()
+    await vectors.ensure_collection(embedder.dimension)
+    decisions, reviews = DictDecisions(), DictReviews()
+    predict = embedding_predict(
+        embedder,
+        vectors,
+        decisions,
+        reviews,
+        model_version="tiny-0",
+        neighbours_limit=5,
+        min_similarity=0.5,
+    )
+    event = ContentEvent.new_text("you are an idiot", source="api")
+    decision = verdict(event, "review_required", "insult")
+    decisions.rows[event.idempotency_key] = decision
+    reviews.rows[decision.event_id] = [
+        ReviewOutcome("escalate", None),
+        ReviewOutcome("overturn", "block"),
+    ]
+    await predict(event)
+    await predict(event)  # a replay overwrites the point and restores it
+
+    [neighbour] = (
+        await predict(ContentEvent.new_text("you are an idiot", source="api"))
+    ).neighbours or []
+    assert neighbour.content_id == event.content_id
+    assert neighbour.decision == "block"

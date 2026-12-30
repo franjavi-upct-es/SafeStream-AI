@@ -130,24 +130,39 @@ before embedding-worker has upserted the item is not applied to Qdrant (rare;
 Phase 5); SSO instead of personal API keys for reviewers (Phase 5); throughput
 at 5 events/s with real models (Phase 6).
 
-## Phase 5 — Weeks 9–10: MLOps, Observability, and Security Hardening
+## Phase 5 — Weeks 9–10: MLOps, Observability, and Security Hardening ✅
 
 **Goals:** production readiness baseline.
 
-- Add OpenTelemetry traces and Prometheus metrics to all services.
-- Wire the OpenTelemetry Collector to Tempo, Prometheus and Loki (ADR-0008).
-- Build Grafana dashboards: throughput, latency, DLQ, score distribution,
-  confusion matrix.
-- Add MLflow model registry and promotion gates.
-- Implement drift checks and retraining recommendations.
-- Add SSO for reviewers, per-service database roles and Kafka ACLs, retention
-  policy, and PII-redaction hooks (RBAC and immutable audit records exist since
-  Phase 4).
-- Add `POST /v1/moderate` for synchronous B2B moderation.
-- Add integration and end-to-end tests.
+- [x] Export traces, metrics and logs from every service through one shared
+      call, with no content in any of them (ADR-0020).
+- [x] Wire the OpenTelemetry Collector to Tempo, Prometheus and Loki (ADR-0008);
+      extend traces across Redis to the live push.
+- [x] Build Grafana dashboards: throughput, latency, DLQ, score distribution,
+      confusion matrix, drift; and Prometheus alerts.
+- [x] Add the MLflow registry and promotion gates; record the lineage of every
+      served model in `model_versions` (ADR-0021).
+- [x] Implement drift checks (PSI and KS), evaluation against ground truth and
+      retraining recommendations in the new `mlops-worker`; show them in the
+      MLOps view.
+- [x] Give each service its own database role and Kafka user with ACLs; expire
+      content and reviewer identities; mask personal data (ADR-0022).
+- [x] Apply reviews that arrive before the item's embedding (carried over from
+      Phase 4).
+- [x] Add integration tests for all of it.
 
 **Exit criteria:** dashboards are live; traces cross service boundaries; model
-versions are traceable; security checklist passes.
+versions are traceable; security checklist passes. Checked by
+`tests/integration/test_phase5_observability.py`, `test_phase5_mlops.py` and
+`test_phase5_security.py`, and
+[docs/security-checklist.md](docs/security-checklist.md).
+
+**Dropped:** `POST /v1/moderate` (no B2B client needs it). **Moved to the
+backlog:** single sign-on for reviewers; personal API keys stay.
+
+**Carried forward:** throughput at 5 events/s with real models (Phase 6); an
+expiry for embeddings in Qdrant (ADR-0022, open question); alert routing; labels
+for images, without which the image model's quality is not measured.
 
 ## Phase 6 — Weeks 11–12: Load Testing and Release Candidate
 
@@ -168,5 +183,5 @@ tested; release notes and runbooks published.
 environment-driven URLs, auth/rate limiting, observability baseline.  
 **P1:** MLflow, drift detection, RBAC, retention/PII policy, load-test
 automation.  
-**P2:** Kubernetes manifests, multi-region deployment, advanced video
-moderation, active-learning loop.
+**P2:** single sign-on for reviewers (OIDC), Kubernetes manifests, multi-region
+deployment, advanced video moderation, active-learning loop.

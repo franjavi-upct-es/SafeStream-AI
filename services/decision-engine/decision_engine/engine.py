@@ -22,6 +22,9 @@ auditors can read what was judged, and every new verdict is announced on the
 Redis `decisions` channel for live views. That announcement is best effort:
 a Redis outage is logged and counted, never retried, and never blocks a
 decision (ADR-0005).
+
+Phase 5 (ADR-0022): the copy stored in `content_events`, and therefore the
+live preview taken from it, has personal data masked by a `Redactor`.
 """
 
 import asyncio
@@ -37,11 +40,13 @@ from opentelemetry import trace
 from opentelemetry.trace import Tracer
 
 from decision_engine.policy import Outcome, Policy, content_type_of, decide
+from safestream_common import metrics
 from safestream_common.config import TopicSettings
 from safestream_common.consumer import Record
 from safestream_common.fanout import Broker, decision_message
 from safestream_common.kafka import ContractProducer
 from safestream_common.logging import get_logger
+from safestream_common.redaction import Redactor
 from safestream_common.schemas import (
     ContentEvent,
     ContentType,
@@ -105,10 +110,12 @@ class EngineStats:
     content_stored: int = 0
     fanout_published: int = 0
     fanout_failed: int = 0
+    redactions: Counter[str] = field(default_factory=Counter)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "content_stored": self.content_stored,
+            "redactions": dict(self.redactions),
             "fanout_published": self.fanout_published,
             "fanout_failed": self.fanout_failed,
             "decided": dict(self.decided),
@@ -229,6 +236,7 @@ class DecisionEngine:
         producer: ContractProducer,
         topics: TopicSettings,
         content: ContentStore,
+        redactor: Redactor | None = None,
         broker: Broker | None = None,
         decisions_channel: str = "safestream:decisions",
         tracer: Tracer | None = None,
@@ -244,6 +252,7 @@ class DecisionEngine:
         self._producer = producer
         self._topic = topics.decisions
         self._content = content
+        self._redactor = redactor
         self._broker = broker
         self._channel = decisions_channel
         self._tracer = tracer or trace.get_tracer(__name__)
@@ -254,14 +263,14 @@ class DecisionEngine:
         self._sweep_interval_s = sweep_interval_s
         self.stats = EngineStats()
 
-    # -- consuming ------------------------------------------------------------
+    # -- consuming -----------------------------------------------------------------
 
     async def handle(
         self, event: ContentEvent | ModelResult, record: Record
     ) -> None:
         if isinstance(event, ContentEvent):
             content_type: ContentType = event.content_type
-            if await self._content.save(event):
+            if await self._content.save(self._redacted(event)):
                 self.stats.content_stored += 1
         else:
             content_type = content_type_of(event.worker)
@@ -288,7 +297,23 @@ class DecisionEngine:
         )
         await self.try_decide(key, event.content_id, content_type, force=False)
 
-    # -- deciding -------------------------------------------------------------
+    def _redacted(self, event: ContentEvent) -> ContentEvent:
+        """The event as it is stored for auditors, without personal data.
+
+        Only the stored copy changes: the models score the original text.
+        """
+        text = event.payload.text
+        if self._redactor is None or text is None:
+            return event
+        clean, found = self._redactor.redact(text)
+        if not found:
+            return event
+        self.stats.redactions.update(found)
+        return event.model_copy(
+            update={"payload": event.payload.model_copy(update={"text": clean})}
+        )
+
+    # -- deciding --------------------------------------------------------------------
 
     async def try_decide(
         self,
@@ -327,10 +352,11 @@ class DecisionEngine:
             if created:
                 self.stats.decided[stored.decision] += 1
                 self.stats.reasons[stored.reason] += 1
+                metrics.decision(stored.decision, stored.reason, content_type)
             await self._producer.publish(self._topic, stored)
             await self._pending.remove(key)
         if created:
-            await self.announce(stored)
+            await self.announce(stored, created=True)
         _log.info(
             "decided",
             content_id=str(content_id),
@@ -344,12 +370,19 @@ class DecisionEngine:
         )
         return stored
 
-    async def announce(self, decision: Decision) -> None:
+    async def announce(
+        self, decision: Decision, *, created: bool = False
+    ) -> None:
         """Best-effort live fan-out of a verdict (never raises)."""
         if self._broker is None:
             return
         try:
             content = await self._content.get(decision.idempotency_key)
+            if created and content is not None:
+                metrics.decision_latency(
+                    content.content_type,
+                    (decision.decided_at - content.occurred_at).total_seconds(),
+                )
             message = decision_message(
                 decision,
                 content_type=(
@@ -362,15 +395,17 @@ class DecisionEngine:
             )
             await self._broker.publish(self._channel, message)
             self.stats.fanout_published += 1
+            metrics.fanout("decisions", ok=True)
         except Exception:
             self.stats.fanout_failed += 1
+            metrics.fanout("decisions", ok=False)
             _log.warning(
                 "decision_fanout_failed",
                 content_id=str(decision.content_id),
                 exc_info=True,
             )
 
-    # -- timeouts -------------------------------------------------------------
+    # -- timeouts ---------------------------------------------------------------------
 
     async def sweep_once(self) -> int:
         """Decide every expired pending item; returns how many were handled."""
@@ -401,8 +436,7 @@ class DecisionEngine:
                 handled = await self.sweep_once()
                 self.stats.sweeps += 1
             except Exception:
-                # Transient (database, broker): leases expire, the next sweep
-                # retries.
+                # Transient (database, broker): leases expire, the next sweep retries.
                 self.stats.sweep_errors += 1
                 _log.warning("sweep_failed", exc_info=True)
                 handled = 0

@@ -282,11 +282,7 @@ def test_auditors_review_and_stale_reviews_conflict(
     # review_required is not a final verdict: the supervisor resolves it.
     assert review(keys["supervisor"], item, "confirm", escalation)[0] == 422
     status, body, _ = review(
-        keys["supervisor"],
-        item,
-        "overturn",
-        escalation,
-        final_decision="allow",
+        keys["supervisor"], item, "overturn", escalation, final_decision="allow"
     )
     assert status == 201, body
     assert body["review"]["previous_review_id"] == escalation

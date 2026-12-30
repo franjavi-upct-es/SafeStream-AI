@@ -36,14 +36,15 @@ from ingestion_producer.sources import (
     TextSource,
 )
 from safestream_common.health import ReadinessCheck, build_health_router
+from safestream_common.http import NATIVE_TELEMETRY_OFF, TelemetryMiddleware
 from safestream_common.kafka import (
     ContractProducer,
     ProducerBackend,
     create_kafka_producer,
 )
-from safestream_common.logging import configure_logging, get_logger
+from safestream_common.logging import get_logger
 from safestream_common.retry import RetryPolicy, retry_async
-from safestream_common.tracing import configure_tracing
+from safestream_common.telemetry import configure_telemetry
 
 _log = get_logger(__name__)
 
@@ -83,13 +84,15 @@ def create_app(
 ) -> FastAPI:
     """Build the app. Tests inject fakes; production passes only settings."""
     checks: dict[str, ReadinessCheck] = {}
+    service_name = settings.service.service_name
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         service = settings.service
-        configure_logging(service.service_name, service.log_level)
-        provider = tracer_provider or configure_tracing(service)
-        tracer = provider.get_tracer("ingestion_producer")
+        telemetry = configure_telemetry(
+            service, tracer_provider=tracer_provider
+        )
+        tracer = telemetry.tracer_provider.get_tracer("ingestion_producer")
 
         producer = ContractProducer(
             kafka_backend or create_kafka_producer(settings.kafka),
@@ -171,8 +174,8 @@ def create_app(
                 pass  # already logged by on_done
             checks.clear()
             await producer.stop()
-            provider.shutdown()
             _log.info("producer_stopped", **pipeline.stats.as_dict())
+            telemetry.shutdown()
 
     app = FastAPI(
         title="SafeStream ingestion-producer",
@@ -180,7 +183,9 @@ def create_app(
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
+        telemetry=NATIVE_TELEMETRY_OFF,
     )
+    app.add_middleware(TelemetryMiddleware, tracer_name=service_name)
     app.include_router(build_health_router(checks))
 
     @app.get("/status", tags=["status"])

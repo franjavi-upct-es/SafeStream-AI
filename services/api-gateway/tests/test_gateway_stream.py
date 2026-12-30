@@ -229,3 +229,33 @@ async def test_the_hub_resubscribes_after_a_broker_failure() -> None:
     stop.set()
     await broker.publish("c", {"n": 2})
     await asyncio.wait_for(task, 2)
+
+
+async def test_the_live_push_joins_the_trace_and_hides_it_from_browsers() -> (
+    None
+):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from api_gateway.stream import Hub
+    from safestream_common.fanout import InMemoryBroker
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("t")
+    broker = InMemoryBroker()
+    with tracer.start_as_current_span("decide") as decided:
+        await broker.publish(
+            "d", {"type": "decision", "v": 1, "data": {"decided_at": "bad"}}
+        )
+    [(_, message)] = broker.published
+    Hub(broker, ["d"], queue_size=1, tracer=tracer).relay(message)
+
+    assert "trace" not in message
+    push = exporter.get_finished_spans()[-1]
+    assert push.name == "stream decision push"
+    assert push.context.trace_id == decided.get_span_context().trace_id

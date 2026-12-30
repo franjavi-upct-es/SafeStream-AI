@@ -1,6 +1,5 @@
 # shared/db/safestream_db/results.py
-"""`model_results` repository (implements
-`safestream_common.inference.ResultRepository`).
+"""`model_results` repository (implements `safestream_common.inference.ResultRepository`).
 
 `save()` relies on the `(idempotency_key, worker)` unique constraint: the
 insert is `ON CONFLICT DO NOTHING`, and when another delivery won the race the
@@ -71,6 +70,9 @@ def create_engine(settings: DatabaseSettings) -> AsyncEngine:
         settings.url(),
         pool_size=settings.pool_size,
         pool_pre_ping=True,
+        # Errors are logged; without this they quote the statement's values,
+        # and for content_events one of those is somebody's text.
+        hide_parameters=True,
         connect_args={"timeout": settings.connect_timeout_s},
     )
 
@@ -90,9 +92,7 @@ class PostgresResultRepository:
             row = (await conn.execute(query)).mappings().first()
         return row_to_result(row) if row is not None else None
 
-    async def find_all(
-        self, idempotency_key: str
-    ) -> dict[Worker, ModelResult]:
+    async def find_all(self, idempotency_key: str) -> dict[Worker, ModelResult]:
         """Every worker's stored result for one content revision."""
         query = select(model_results).where(
             model_results.c.idempotency_key == idempotency_key

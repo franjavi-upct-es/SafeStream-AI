@@ -27,6 +27,9 @@ and draft an ADR here instead of guessing.
 | [0014](0014-consumer-semantics-and-result-persistence.md) | At-least-once consumers, Postgres-backed idempotency, immutable results           | Proposed |
 | [0015](0015-decision-join-and-policy.md)                  | Decision engine joins in PostgreSQL; versioned, hash-checked policy               | Proposed |
 | [0016](0016-embeddings-and-semantic-search.md)            | Embeddings in Qdrant with a single writer; search through an early api-gateway    | Proposed |
-| [0017](0017-gateway-edge-auth-and-live-stream.md)         | One public edge: API keys in PostgreSQL, Redis limits, live stream in the gateway | Proposed |
-| [0018](0018-human-review-model.md)                        | Append-only human reviews with linear history                                     | Proposed |
-| [0019](0019-triage-ui.md)                                 | Same-origin React UI, keyboard-first triage, occlusion highlighting               | Proposed |
+| [0017](0017-gateway-edge-auth-and-live-stream.md)         | One public edge: API keys in PostgreSQL, Redis limits, live stream in the gateway | Accepted |
+| [0018](0018-human-review-model.md)                        | Append-only human reviews with linear history                                     | Accepted |
+| [0019](0019-triage-ui.md)                                 | Same-origin React UI, keyboard-first triage, occlusion highlighting               | Accepted |
+| [0020](0020-telemetry-pipeline.md)                        | Telemetry: one OTLP endpoint, three backends, no content                          | Proposed |
+| [0021](0021-model-lineage-monitoring-and-registry.md)     | Model lineage, drift monitoring and gated promotion                               | Proposed |
+| [0022](0022-least-privilege-and-data-retention.md)        | One identity per service, data retention and PII redaction                        | Proposed |

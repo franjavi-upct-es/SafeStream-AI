@@ -7,8 +7,10 @@
 #                  decision-engine, api-gateway, ui).
 #   dev            Developer tools on top of core (Redpanda Console).
 #   ml             Inference workers (nlp-worker, cv-worker, embedding-worker);
-#                  needs core.
-#   observability  OTel Collector, Tempo, Prometheus, Loki, Grafana (Phase 5).
+#                  plus mlops-worker (drift, evaluation, retention); needs core.
+#   observability  OTel Collector, Tempo, Prometheus, Loki, Grafana and the
+#                  MLflow registry; needs core. Set OTEL_ENABLED=true so the
+#                  services export to it (`make observability` does both).
 #
 # Every value that depends on the deployment (credentials, host ports, bind
 # address, advertised hosts) comes from `.env`; there are no defaults here, so
@@ -19,668 +21,931 @@
 name: safestream-ai
 
 x-logging: &logging
-    driver: json-file
-    options:
-        max-size: "10m"
-        max-file: "3"
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
 
 x-healthcheck-timing: &healthcheck-timing
-    interval: 10s
-    timeout: 5s
-    retries: 12
-    start_period: 20s
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 20s
 
-# Readiness probe for the Python services (port from their own environment).
-# Shared by the inference workers; each overrides its name and consumer group.
+# Shared by the inference workers; each adds its name, consumer group and its
+# own Kafka and PostgreSQL logins (ADR-0022).
 x-worker-environment: &worker-environment
-    SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
-    ENVIRONMENT: ${ENVIRONMENT:?}
-    LOG_LEVEL: ${LOG_LEVEL:?}
-    OTEL_ENABLED: ${OTEL_ENABLED:?}
-    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-    KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
-    POSTGRES_HOST: postgres
-    POSTGRES_PORT: "5432"
-    POSTGRES_DB: ${POSTGRES_DB:?}
-    POSTGRES_USER: ${POSTGRES_APP_USER:?}
-    POSTGRES_PASSWORD: ${POSTGRES_APP_PASSWORD:?}
-    WORKER_HTTP_PORT: ${WORKER_HTTP_PORT:?}
-    WORKER_MODELS_CONFIG_PATH: ${MODELS_CONFIG_PATH:?}
-    HF_TOKEN: ${HF_TOKEN:-}
+  SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
+  ENVIRONMENT: ${ENVIRONMENT:?}
+  LOG_LEVEL: ${LOG_LEVEL:?}
+  OTEL_ENABLED: ${OTEL_ENABLED:?}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+  KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:?}
+  KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:?}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: '5432'
+  POSTGRES_DB: ${POSTGRES_DB:?}
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  WORKER_HTTP_PORT: ${WORKER_HTTP_PORT:?}
+  WORKER_MODELS_CONFIG_PATH: ${MODELS_CONFIG_PATH:?}
+  HF_TOKEN: ${HF_TOKEN:-}
 
+# Readiness probe for the inference workers (port from their environment).
 x-python-readyz: &python-readyz
-    - CMD
-    - python
-    - -c
-    - >-
-        import os, urllib.request;
-        urllib.request.urlopen(
-        f"http://127.0.0.1:{os.environ['WORKER_HTTP_PORT']}/readyz", timeout=4)
+  - CMD
+  - python
+  - -c
+  - >-
+    import os, urllib.request;
+    urllib.request.urlopen(
+    f"http://127.0.0.1:{os.environ['WORKER_HTTP_PORT']}/readyz", timeout=4)
 
 services:
-    # ---------------------------------------------------------------------------
-    # Event backbone: Redpanda (Kafka API), single node (ADR-0001).
-    #   internal listener  redpanda:9092         container-to-container traffic
-    #   external listener  host:REDPANDA_KAFKA_HOST_PORT  tools/tests on the host
-    # ---------------------------------------------------------------------------
-    redpanda:
-        image: redpandadata/redpanda:v24.2.18
-        profiles: [core, dev]
-        command:
-            - redpanda
-            - start
-            - --mode=dev-container
-            - --smp=1
-            - --memory=${REDPANDA_MEMORY:?}
-            - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
-            - --advertise-kafka-addr=internal://redpanda:9092,external://${REDPANDA_EXTERNAL_ADVERTISED_HOST:?}:${REDPANDA_KAFKA_HOST_PORT:?}
-            - --rpc-addr=redpanda:33145
-            - --advertise-rpc-addr=redpanda:33145
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${REDPANDA_KAFKA_HOST_PORT:?}:19092"
-        volumes:
-            - redpanda_data:/var/lib/redpanda/data
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                [
-                    "CMD-SHELL",
-                    "rpk cluster health | grep -Eq 'Healthy:[[:space:]]+true'",
-                ]
-        deploy:
-            resources:
-                limits: { cpus: "1.0", memory: 1536M }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # Event backbone: Redpanda (Kafka API), single node (ADR-0001).
+  #   internal listener  redpanda:9092         container-to-container traffic
+  #   external listener  host:REDPANDA_KAFKA_HOST_PORT  tools/tests on the host
+  # ---------------------------------------------------------------------------
+  redpanda:
+    image: redpandadata/redpanda:v24.2.18
+    profiles: [core, dev]
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=${REDPANDA_MEMORY:?}
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://${REDPANDA_EXTERNAL_ADVERTISED_HOST:?}:${REDPANDA_KAFKA_HOST_PORT:?}
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${REDPANDA_KAFKA_HOST_PORT:?}:19092'
+    environment:
+      # Created on the first start of an empty volume (ADR-0022).
+      RP_BOOTSTRAP_USER: safestream-admin:${KAFKA_ADMIN_PASSWORD:?}:${KAFKA_SASL_MECHANISM:?}
+      <<: &rpk-login
+        RPK_USER: safestream-admin
+        RPK_PASS: ${KAFKA_ADMIN_PASSWORD:?}
+        RPK_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:?}
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+      - ./infra/redpanda/bootstrap.yaml:/etc/redpanda/.bootstrap.yaml:ro
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        [
+          'CMD-SHELL',
+          "rpk cluster health | grep -Eq 'Healthy:[[:space:]]+true'",
+        ]
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 1536M }
+    logging: *logging
+    restart: unless-stopped
 
-    # One-shot: creates/converges topics and disables auto-creation.
-    redpanda-init:
-        image: redpandadata/redpanda:v24.2.18
-        profiles: [core, dev]
-        depends_on:
-            redpanda:
-                condition: service_healthy
-        entrypoint: ["/bin/bash", "/scripts/init-topics.sh"]
-        environment:
-            KAFKA_BROKERS: redpanda:9092
-            REDPANDA_ADMIN_HOSTS: redpanda:9644
-            TOPIC_PARTITIONS: ${TOPIC_PARTITIONS:?}
-            TOPIC_REPLICATION_FACTOR: ${TOPIC_REPLICATION_FACTOR:?}
-            TOPIC_RETENTION_MS: ${TOPIC_RETENTION_MS:?}
-            TOPIC_DLQ_RETENTION_MS: ${TOPIC_DLQ_RETENTION_MS:?}
-        volumes:
-            - ./infra/scripts/init-topics.sh:/scripts/init-topics.sh:ro
-        deploy:
-            resources:
-                limits: { cpus: "0.5", memory: 256M }
-        logging: *logging
-        restart: "no"
+  # One-shot: creates/converges topics, then one user per service with its ACLs.
+  redpanda-init:
+    image: redpandadata/redpanda:v24.2.18
+    profiles: [core, dev]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint:
+      ['/bin/bash', '-c', '/scripts/init-topics.sh && /scripts/init-acls.sh']
+    environment:
+      <<: *rpk-login
+      KAFKA_PASSWORD_INGESTION_PRODUCER: ${KAFKA_PASSWORD_INGESTION_PRODUCER:?}
+      KAFKA_PASSWORD_NLP_WORKER: ${KAFKA_PASSWORD_NLP_WORKER:?}
+      KAFKA_PASSWORD_CV_WORKER: ${KAFKA_PASSWORD_CV_WORKER:?}
+      KAFKA_PASSWORD_EMBEDDING_WORKER: ${KAFKA_PASSWORD_EMBEDDING_WORKER:?}
+      KAFKA_PASSWORD_DECISION_ENGINE: ${KAFKA_PASSWORD_DECISION_ENGINE:?}
+      KAFKA_PASSWORD_API_GATEWAY: ${KAFKA_PASSWORD_API_GATEWAY:?}
+      KAFKA_PASSWORD_MLOPS_WORKER: ${KAFKA_PASSWORD_MLOPS_WORKER:?}
+      KAFKA_BROKERS: redpanda:9092
+      REDPANDA_ADMIN_HOSTS: redpanda:9644
+      TOPIC_PARTITIONS: ${TOPIC_PARTITIONS:?}
+      TOPIC_REPLICATION_FACTOR: ${TOPIC_REPLICATION_FACTOR:?}
+      TOPIC_RETENTION_MS: ${TOPIC_RETENTION_MS:?}
+      TOPIC_DLQ_RETENTION_MS: ${TOPIC_DLQ_RETENTION_MS:?}
+    volumes:
+      - ./infra/scripts/init-topics.sh:/scripts/init-topics.sh:ro
+      - ./infra/scripts/init-acls.sh:/scripts/init-acls.sh:ro
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+    logging: *logging
+    restart: 'no'
 
-    # ---------------------------------------------------------------------------
-    # Metadata store. Schema migrations arrive with the first consumer (Phase 2).
-    # ---------------------------------------------------------------------------
-    postgres:
-        image: postgres:16.6-alpine
-        profiles: [core, dev]
-        environment:
-            POSTGRES_USER: ${POSTGRES_USER:?}
-            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
-            POSTGRES_DB: ${POSTGRES_DB:?}
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${POSTGRES_HOST_PORT:?}:5432"
-        volumes:
-            - postgres_data:/var/lib/postgresql/data
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                [
-                    "CMD-SHELL",
-                    'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"',
-                ]
-        deploy:
-            resources:
-                limits: { cpus: "1.0", memory: 512M }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # Metadata store.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16.6-alpine
+    profiles: [core, dev]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${POSTGRES_HOST_PORT:?}:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        ['CMD-SHELL', 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 512M }
+    logging: *logging
+    restart: unless-stopped
 
-    # One-shot: Alembic migrations plus the least-privilege application role
-    # that every service connects as (ADR-0014).
-    db-migrate:
-        build:
-            context: .
-            dockerfile: shared/db/Dockerfile
-        image: safestream/db-migrate:${SAFESTREAM_IMAGE_TAG:?}
-        profiles: [core, dev]
-        depends_on:
-            postgres:
-                condition: service_healthy
-        environment:
-            SERVICE_NAME: db-migrate
-            POSTGRES_HOST: postgres
-            POSTGRES_PORT: "5432"
-            POSTGRES_DB: ${POSTGRES_DB:?}
-            POSTGRES_USER: ${POSTGRES_USER:?}
-            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
-            POSTGRES_APP_USER: ${POSTGRES_APP_USER:?}
-            POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?}
-        deploy:
-            resources:
-                limits: { cpus: "0.5", memory: 256M }
-        logging: *logging
-        restart: "no"
+  # One-shot: Alembic migrations, one least-privilege role per service, the
+  # retention policy and the MLflow database (ADR-0014, ADR-0022).
+  db-migrate:
+    build:
+      context: .
+      dockerfile: shared/db/Dockerfile
+    image: safestream/db-migrate:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [core, dev]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: db-migrate
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: '5432'
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_ROLE_PASSWORD_NLP_WORKER: ${POSTGRES_ROLE_PASSWORD_NLP_WORKER:?}
+      POSTGRES_ROLE_PASSWORD_CV_WORKER: ${POSTGRES_ROLE_PASSWORD_CV_WORKER:?}
+      POSTGRES_ROLE_PASSWORD_EMBEDDING_WORKER: ${POSTGRES_ROLE_PASSWORD_EMBEDDING_WORKER:?}
+      POSTGRES_ROLE_PASSWORD_DECISION_ENGINE: ${POSTGRES_ROLE_PASSWORD_DECISION_ENGINE:?}
+      POSTGRES_ROLE_PASSWORD_API_GATEWAY: ${POSTGRES_ROLE_PASSWORD_API_GATEWAY:?}
+      POSTGRES_ROLE_PASSWORD_MLOPS_WORKER: ${POSTGRES_ROLE_PASSWORD_MLOPS_WORKER:?}
+      POSTGRES_ROLE_PASSWORD_MLFLOW: ${POSTGRES_ROLE_PASSWORD_MLFLOW:?}
+      RETENTION_CONTENT_DAYS: ${RETENTION_CONTENT_DAYS:?}
+      RETENTION_REVIEW_DAYS: ${RETENTION_REVIEW_DAYS:?}
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+    logging: *logging
+    restart: 'no'
 
-    # ---------------------------------------------------------------------------
-    # Vector store (ADR-0002, ADR-0016). API key required for every data
-    # endpoint; health endpoints stay open for probes. The read-only key can
-    # search but not write: embedding-worker holds the read-write key, the
-    # api-gateway only the read-only one.
-    # ---------------------------------------------------------------------------
-    qdrant:
-        image: qdrant/qdrant:v1.20.0
-        profiles: [core, dev]
-        environment:
-            QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?}
-            QDRANT__SERVICE__READ_ONLY_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?}
-            QDRANT__TELEMETRY_DISABLED: "true"
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${QDRANT_HTTP_HOST_PORT:?}:6333"
-            - "${HOST_BIND_ADDRESS:?}:${QDRANT_GRPC_HOST_PORT:?}:6334"
-        volumes:
-            - qdrant_data:/qdrant/storage
-        healthcheck:
-            <<: *healthcheck-timing
-            # The image ships bash but neither curl nor wget.
-            test:
-                - CMD-SHELL
-                - >-
-                    bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333
-                    && printf "GET /readyz HTTP/1.0\r\n\r\n" >&3
-                    && head -1 <&3 | grep -q " 200 "'
-        deploy:
-            resources:
-                limits: { cpus: "1.0", memory: 1G }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # Vector store (ADR-0002, ADR-0016). API key required for every data
+  # endpoint; health endpoints stay open for probes. The read-only key can
+  # search but not write: embedding-worker holds the read-write key, the
+  # api-gateway only the read-only one.
+  # ---------------------------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.20.0
+    profiles: [core, dev]
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?}
+      QDRANT__SERVICE__READ_ONLY_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?}
+      QDRANT__TELEMETRY_DISABLED: 'true'
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${QDRANT_HTTP_HOST_PORT:?}:6333'
+      - '${HOST_BIND_ADDRESS:?}:${QDRANT_GRPC_HOST_PORT:?}:6334'
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      <<: *healthcheck-timing
+      # The image ships bash but neither curl nor wget.
+      test:
+        - CMD-SHELL
+        - >-
+          bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333
+          && printf "GET /readyz HTTP/1.0\r\n\r\n" >&3
+          && head -1 <&3 | grep -q " 200 "'
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 1G }
+    logging: *logging
+    restart: unless-stopped
 
-    # ---------------------------------------------------------------------------
-    # Cache, rate-limit counters and WebSocket fan-out (ADR-0005).
-    # ---------------------------------------------------------------------------
-    redis:
-        image: redis:7.4.2-alpine
-        profiles: [core, dev]
-        environment:
-            REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-        command:
-            - sh
-            - -c
-            - exec redis-server --requirepass "$${REDIS_PASSWORD}" --appendonly yes --save 60 1000
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${REDIS_HOST_PORT:?}:6379"
-        volumes:
-            - redis_data:/data
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                [
-                    "CMD-SHELL",
-                    'REDISCLI_AUTH="$${REDIS_PASSWORD}" redis-cli ping | grep -q PONG',
-                ]
-        deploy:
-            resources:
-                limits: { cpus: "0.5", memory: 256M }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # Cache, rate-limit counters and WebSocket fan-out (ADR-0005).
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7.4.2-alpine
+    profiles: [core, dev]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+    command:
+      - sh
+      - -c
+      - exec redis-server --requirepass "$${REDIS_PASSWORD}" --appendonly yes --save 60 1000
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${REDIS_HOST_PORT:?}:6379'
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        [
+          'CMD-SHELL',
+          'REDISCLI_AUTH="$${REDIS_PASSWORD}" redis-cli ping | grep -q PONG',
+        ]
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+    logging: *logging
+    restart: unless-stopped
 
-    # ---------------------------------------------------------------------------
-    # Object storage for media (ADR-0003). Built from upstream source because
-    # MinIO no longer publishes container images (ADR-0012).
-    # ---------------------------------------------------------------------------
-    minio:
-        build:
-            context: infra/docker/minio
-        image: safestream/minio:RELEASE.2025-10-15T17-29-55Z
-        profiles: [core, dev]
-        environment:
-            MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
-            MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
-            MINIO_BROWSER_REDIRECT: "false"
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${MINIO_API_HOST_PORT:?}:9000"
-            - "${HOST_BIND_ADDRESS:?}:${MINIO_CONSOLE_HOST_PORT:?}:9001"
-        volumes:
-            - minio_data:/data
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                [
-                    "CMD-SHELL",
-                    "wget -q --spider http://127.0.0.1:9000/minio/health/ready",
-                ]
-        deploy:
-            resources:
-                limits: { cpus: "1.0", memory: 1G }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # Object storage for media (ADR-0003). Built from upstream source because
+  # MinIO no longer publishes container images (ADR-0012).
+  # ---------------------------------------------------------------------------
+  minio:
+    build:
+      context: infra/docker/minio
+    image: safestream/minio:RELEASE.2025-10-15T17-29-55Z
+    profiles: [core, dev]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
+      MINIO_BROWSER_REDIRECT: 'false'
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${MINIO_API_HOST_PORT:?}:9000'
+      - '${HOST_BIND_ADDRESS:?}:${MINIO_CONSOLE_HOST_PORT:?}:9001'
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        [
+          'CMD-SHELL',
+          'wget -q --spider http://127.0.0.1:9000/minio/health/ready',
+        ]
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 1G }
+    logging: *logging
+    restart: unless-stopped
 
-    # One-shot: buckets plus least-privilege identities for the producer
-    # (write raw-media), the cv-worker (read raw-media) and the api-gateway
-    # (write raw-media/api/, read raw-media).
-    minio-init:
-        image: safestream/minio:RELEASE.2025-10-15T17-29-55Z
-        profiles: [core, dev]
-        depends_on:
-            minio:
-                condition: service_healthy
-        entrypoint: ["/bin/sh", "/scripts/init-buckets.sh"]
-        environment:
-            MINIO_ENDPOINT: http://minio:9000
-            MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
-            MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
-            S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
-            S3_BUCKET_QUARANTINE: ${S3_BUCKET_QUARANTINE:?}
-            S3_BUCKET_EXPORTS: ${S3_BUCKET_EXPORTS:?}
-            PRODUCER_S3_ACCESS_KEY_ID: ${PRODUCER_S3_ACCESS_KEY_ID:?}
-            PRODUCER_S3_SECRET_ACCESS_KEY: ${PRODUCER_S3_SECRET_ACCESS_KEY:?}
-            CV_S3_ACCESS_KEY_ID: ${CV_S3_ACCESS_KEY_ID:?}
-            CV_S3_SECRET_ACCESS_KEY: ${CV_S3_SECRET_ACCESS_KEY:?}
-            GATEWAY_S3_ACCESS_KEY_ID: ${GATEWAY_S3_ACCESS_KEY_ID:?}
-            GATEWAY_S3_SECRET_ACCESS_KEY: ${GATEWAY_S3_SECRET_ACCESS_KEY:?}
-        volumes:
-            - ./infra/scripts/init-buckets.sh:/scripts/init-buckets.sh:ro
-        deploy:
-            resources:
-                # `mc admin` calls peak above 128M.
-                limits: { cpus: "0.5", memory: 384M }
-        logging: *logging
-        restart: "no"
+  # One-shot: buckets plus least-privilege identities for the producer
+  # (write raw-media), the cv-worker (read raw-media), the api-gateway
+  # (write raw-media/api/, read raw-media) and MLflow (its own bucket).
+  # Images expire with the content they belong to (ADR-0022).
+  minio-init:
+    image: safestream/minio:RELEASE.2025-10-15T17-29-55Z
+    profiles: [core, dev]
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ['/bin/sh', '/scripts/init-buckets.sh']
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
+      S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
+      S3_BUCKET_QUARANTINE: ${S3_BUCKET_QUARANTINE:?}
+      S3_BUCKET_EXPORTS: ${S3_BUCKET_EXPORTS:?}
+      S3_BUCKET_MLFLOW: ${S3_BUCKET_MLFLOW:?}
+      RETENTION_CONTENT_DAYS: ${RETENTION_CONTENT_DAYS:?}
+      PRODUCER_S3_ACCESS_KEY_ID: ${PRODUCER_S3_ACCESS_KEY_ID:?}
+      PRODUCER_S3_SECRET_ACCESS_KEY: ${PRODUCER_S3_SECRET_ACCESS_KEY:?}
+      CV_S3_ACCESS_KEY_ID: ${CV_S3_ACCESS_KEY_ID:?}
+      CV_S3_SECRET_ACCESS_KEY: ${CV_S3_SECRET_ACCESS_KEY:?}
+      GATEWAY_S3_ACCESS_KEY_ID: ${GATEWAY_S3_ACCESS_KEY_ID:?}
+      GATEWAY_S3_SECRET_ACCESS_KEY: ${GATEWAY_S3_SECRET_ACCESS_KEY:?}
+      MLFLOW_S3_ACCESS_KEY_ID: ${MLFLOW_S3_ACCESS_KEY_ID:?}
+      MLFLOW_S3_SECRET_ACCESS_KEY: ${MLFLOW_S3_SECRET_ACCESS_KEY:?}
+    volumes:
+      - ./infra/scripts/init-buckets.sh:/scripts/init-buckets.sh:ro
+    deploy:
+      resources:
+        # `mc admin` calls peak above 128M.
+        limits: { cpus: '0.5', memory: 384M }
+    logging: *logging
+    restart: 'no'
 
-    # ---------------------------------------------------------------------------
-    # ingestion-producer: streams synthetic or mounted datasets into content.raw
-    # (images go to MinIO first) and labels into content.ground_truth.
-    # ---------------------------------------------------------------------------
-    ingestion-producer:
-        build:
-            context: .
-            dockerfile: services/ingestion-producer/Dockerfile
-        image: safestream/ingestion-producer:${SAFESTREAM_IMAGE_TAG:?}
-        profiles: [core, dev]
-        depends_on:
-            redpanda-init:
-                condition: service_completed_successfully
-            minio-init:
-                condition: service_completed_successfully
-        environment:
-            SERVICE_NAME: ingestion-producer
-            SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
-            ENVIRONMENT: ${ENVIRONMENT:?}
-            LOG_LEVEL: ${LOG_LEVEL:?}
-            OTEL_ENABLED: ${OTEL_ENABLED:?}
-            OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-            KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
-            KAFKA_CLIENT_ID: ingestion-producer
-            S3_ENDPOINT_URL: http://minio:9000
-            S3_REGION: ${S3_REGION:?}
-            S3_ACCESS_KEY_ID: ${PRODUCER_S3_ACCESS_KEY_ID:?}
-            S3_SECRET_ACCESS_KEY: ${PRODUCER_S3_SECRET_ACCESS_KEY:?}
-            S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
-            PRODUCER_HTTP_PORT: ${PRODUCER_HTTP_PORT:?}
-            PRODUCER_EVENTS_PER_SECOND: ${PRODUCER_EVENTS_PER_SECOND:?}
-            PRODUCER_MAX_EVENTS: ${PRODUCER_MAX_EVENTS:?}
-            PRODUCER_IMAGE_RATIO: ${PRODUCER_IMAGE_RATIO:?}
-            PRODUCER_TEXT_SOURCE: ${PRODUCER_TEXT_SOURCE:?}
-            PRODUCER_IMAGE_SOURCE: ${PRODUCER_IMAGE_SOURCE:?}
-            PRODUCER_JIGSAW_CSV: ${PRODUCER_JIGSAW_CSV:-}
-            PRODUCER_IMAGE_DIR: ${PRODUCER_IMAGE_DIR:-}
-            PRODUCER_LOOP: ${PRODUCER_LOOP:?}
-            PRODUCER_SEED: ${PRODUCER_SEED:-}
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${PRODUCER_HTTP_HOST_PORT:?}:${PRODUCER_HTTP_PORT:?}"
-        volumes:
-            # Datasets are mounted, never baked into images or committed (rule 2).
-            - type: bind
-              source: ${PRODUCER_DATASETS_HOST_DIR:?}
-              target: /datasets
-              read_only: true
-              bind:
-                  create_host_path: true
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                - CMD
-                - python
-                - -c
-                - >-
-                    import os, urllib.request;
-                    urllib.request.urlopen(
-                    f"http://127.0.0.1:{os.environ['PRODUCER_HTTP_PORT']}/readyz", timeout=4)
-        deploy:
-            resources:
-                limits: { cpus: "1.0", memory: 512M }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # ingestion-producer: streams synthetic or mounted datasets into content.raw
+  # (images go to MinIO first) and labels into content.ground_truth.
+  # ---------------------------------------------------------------------------
+  ingestion-producer:
+    build:
+      context: .
+      dockerfile: services/ingestion-producer/Dockerfile
+    image: safestream/ingestion-producer:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [core, dev]
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      SERVICE_NAME: ingestion-producer
+      SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
+      ENVIRONMENT: ${ENVIRONMENT:?}
+      LOG_LEVEL: ${LOG_LEVEL:?}
+      OTEL_ENABLED: ${OTEL_ENABLED:?}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_CLIENT_ID: ingestion-producer
+      KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:?}
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:?}
+      KAFKA_SASL_USERNAME: ingestion-producer
+      KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_INGESTION_PRODUCER:?}
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_REGION: ${S3_REGION:?}
+      S3_ACCESS_KEY_ID: ${PRODUCER_S3_ACCESS_KEY_ID:?}
+      S3_SECRET_ACCESS_KEY: ${PRODUCER_S3_SECRET_ACCESS_KEY:?}
+      S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
+      PRODUCER_HTTP_PORT: ${PRODUCER_HTTP_PORT:?}
+      PRODUCER_EVENTS_PER_SECOND: ${PRODUCER_EVENTS_PER_SECOND:?}
+      PRODUCER_MAX_EVENTS: ${PRODUCER_MAX_EVENTS:?}
+      PRODUCER_IMAGE_RATIO: ${PRODUCER_IMAGE_RATIO:?}
+      PRODUCER_TEXT_SOURCE: ${PRODUCER_TEXT_SOURCE:?}
+      PRODUCER_IMAGE_SOURCE: ${PRODUCER_IMAGE_SOURCE:?}
+      PRODUCER_JIGSAW_CSV: ${PRODUCER_JIGSAW_CSV:-}
+      PRODUCER_IMAGE_DIR: ${PRODUCER_IMAGE_DIR:-}
+      PRODUCER_LOOP: ${PRODUCER_LOOP:?}
+      PRODUCER_SEED: ${PRODUCER_SEED:-}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${PRODUCER_HTTP_HOST_PORT:?}:${PRODUCER_HTTP_PORT:?}'
+    volumes:
+      # Datasets are mounted, never baked into images or committed (rule 2).
+      - type: bind
+        source: ${PRODUCER_DATASETS_HOST_DIR:?}
+        target: /datasets
+        read_only: true
+        bind:
+          create_host_path: true
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, urllib.request;
+          urllib.request.urlopen(
+          f"http://127.0.0.1:{os.environ['PRODUCER_HTTP_PORT']}/readyz", timeout=4)
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 512M }
+    logging: *logging
+    restart: unless-stopped
 
-    # ---------------------------------------------------------------------------
-    # decision-engine: joins model results per content revision, applies
-    # shared/config/policies.yaml and is the only writer of content.decisions
-    # (rule 4, ADR-0015). Without the ml profile every item times out to
-    # review_required / incomplete_results.
-    # ---------------------------------------------------------------------------
-    decision-engine:
-        build:
-            context: .
-            dockerfile: services/decision-engine/Dockerfile
-        image: safestream/decision-engine:${SAFESTREAM_IMAGE_TAG:?}
-        profiles: [core, dev]
-        depends_on:
-            redpanda-init:
-                condition: service_completed_successfully
-            db-migrate:
-                condition: service_completed_successfully
-            redis:
-                condition: service_healthy
-        environment:
-            SERVICE_NAME: decision-engine
-            SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
-            ENVIRONMENT: ${ENVIRONMENT:?}
-            LOG_LEVEL: ${LOG_LEVEL:?}
-            OTEL_ENABLED: ${OTEL_ENABLED:?}
-            OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-            KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
-            KAFKA_CLIENT_ID: decision-engine
-            KAFKA_CONSUMER_GROUP_ID: decision-engine
-            POSTGRES_HOST: postgres
-            POSTGRES_PORT: "5432"
-            POSTGRES_DB: ${POSTGRES_DB:?}
-            POSTGRES_USER: ${POSTGRES_APP_USER:?}
-            POSTGRES_PASSWORD: ${POSTGRES_APP_PASSWORD:?}
-            ENGINE_HTTP_PORT: ${ENGINE_HTTP_PORT:?}
-            ENGINE_POLICY_PATH: ${POLICY_PATH:?}
-            ENGINE_SWEEP_INTERVAL_S: ${ENGINE_SWEEP_INTERVAL_S:?}
-            # Live fan-out of new verdicts to the api-gateway's WebSockets.
-            REDIS_HOST: redis
-            REDIS_PORT: "6379"
-            REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${DECISION_ENGINE_HTTP_HOST_PORT:?}:${ENGINE_HTTP_PORT:?}"
-        volumes:
-            - ./shared/config:/config:ro
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                - CMD
-                - python
-                - -c
-                - >-
-                    import os, urllib.request;
-                    urllib.request.urlopen(
-                    f"http://127.0.0.1:{os.environ['ENGINE_HTTP_PORT']}/readyz", timeout=4)
-        deploy:
-            resources:
-                limits: { cpus: "1.0", memory: 512M }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # decision-engine: joins model results per content revision, applies
+  # shared/config/policies.yaml and is the only writer of content.decisions
+  # (rule 4, ADR-0015). Without the ml profile every item times out to
+  # review_required / incomplete_results.
+  # ---------------------------------------------------------------------------
+  decision-engine:
+    build:
+      context: .
+      dockerfile: services/decision-engine/Dockerfile
+    image: safestream/decision-engine:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [core, dev]
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: decision-engine
+      SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
+      ENVIRONMENT: ${ENVIRONMENT:?}
+      LOG_LEVEL: ${LOG_LEVEL:?}
+      OTEL_ENABLED: ${OTEL_ENABLED:?}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_CLIENT_ID: decision-engine
+      KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:?}
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:?}
+      KAFKA_SASL_USERNAME: decision-engine
+      KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_DECISION_ENGINE:?}
+      KAFKA_CONSUMER_GROUP_ID: decision-engine
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: '5432'
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_USER: safestream_decision_engine
+      POSTGRES_PASSWORD: ${POSTGRES_ROLE_PASSWORD_DECISION_ENGINE:?}
+      ENGINE_HTTP_PORT: ${ENGINE_HTTP_PORT:?}
+      ENGINE_POLICY_PATH: ${POLICY_PATH:?}
+      ENGINE_SWEEP_INTERVAL_S: ${ENGINE_SWEEP_INTERVAL_S:?}
+      ENGINE_REDACT_PII: ${ENGINE_REDACT_PII:?}
+      # Live fan-out of new verdicts to the api-gateway's WebSockets.
+      REDIS_HOST: redis
+      REDIS_PORT: '6379'
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${DECISION_ENGINE_HTTP_HOST_PORT:?}:${ENGINE_HTTP_PORT:?}'
+    volumes:
+      - ./shared/config:/config:ro
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, urllib.request;
+          urllib.request.urlopen(
+          f"http://127.0.0.1:{os.environ['ENGINE_HTTP_PORT']}/readyz", timeout=4)
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 512M }
+    logging: *logging
+    restart: unless-stopped
 
-    # ---------------------------------------------------------------------------
-    # api-gateway: the public API and live stream (ADR-0016, ADR-0017):
-    # ingestion, decisions, the triage queue, reviews (the only writer of
-    # content.audit and audit_reviews), search, metrics and WS /ws/stream.
-    # API keys live in api_clients (`make api-key`); limits are counted in
-    # Redis. Search and highlighting need the ml profile.
-    # ---------------------------------------------------------------------------
-    api-gateway:
-        build:
-            context: .
-            dockerfile: services/api-gateway/Dockerfile
-        image: safestream/api-gateway:${SAFESTREAM_IMAGE_TAG:?}
-        profiles: [core, dev]
-        depends_on:
-            redpanda-init:
-                condition: service_completed_successfully
-            db-migrate:
-                condition: service_completed_successfully
-            minio-init:
-                condition: service_completed_successfully
-            redis:
-                condition: service_healthy
-            qdrant:
-                condition: service_healthy
-        environment:
-            SERVICE_NAME: api-gateway
-            SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
-            ENVIRONMENT: ${ENVIRONMENT:?}
-            LOG_LEVEL: ${LOG_LEVEL:?}
-            OTEL_ENABLED: ${OTEL_ENABLED:?}
-            OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-            GATEWAY_HTTP_PORT: ${GATEWAY_HTTP_PORT:?}
-            GATEWAY_ALLOWED_ORIGINS: ${GATEWAY_ALLOWED_ORIGINS:?}
-            GATEWAY_RATE_LIMIT_FAIL_OPEN: ${GATEWAY_RATE_LIMIT_FAIL_OPEN:?}
-            KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
-            KAFKA_CLIENT_ID: api-gateway
-            POSTGRES_HOST: postgres
-            POSTGRES_PORT: "5432"
-            POSTGRES_DB: ${POSTGRES_DB:?}
-            POSTGRES_USER: ${POSTGRES_APP_USER:?}
-            POSTGRES_PASSWORD: ${POSTGRES_APP_PASSWORD:?}
-            REDIS_HOST: redis
-            REDIS_PORT: "6379"
-            REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-            S3_ENDPOINT_URL: http://minio:9000
-            S3_REGION: ${S3_REGION:?}
-            S3_ACCESS_KEY_ID: ${GATEWAY_S3_ACCESS_KEY_ID:?}
-            S3_SECRET_ACCESS_KEY: ${GATEWAY_S3_SECRET_ACCESS_KEY:?}
-            S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
-            EMBEDDING_URL: http://embedding-worker:${WORKER_HTTP_PORT:?}
-            EMBEDDING_TOKEN: ${EMBEDDING_API_TOKEN:?}
-            EXPLAIN_URL: http://nlp-worker:${WORKER_HTTP_PORT:?}
-            EXPLAIN_TOKEN: ${EXPLAIN_API_TOKEN:?}
-            QDRANT_URL: http://qdrant:6333
-            QDRANT_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?}
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${GATEWAY_HTTP_HOST_PORT:?}:${GATEWAY_HTTP_PORT:?}"
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                - CMD
-                - python
-                - -c
-                - >-
-                    import os, urllib.request;
-                    urllib.request.urlopen(
-                    f"http://127.0.0.1:{os.environ['GATEWAY_HTTP_PORT']}/readyz", timeout=4)
-        deploy:
-            resources:
-                limits: { cpus: "1.0", memory: 512M }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # api-gateway: the public API and live stream (ADR-0016, ADR-0017):
+  # ingestion, decisions, the triage queue, reviews (the only writer of
+  # content.audit and audit_reviews), search, metrics and WS /ws/stream.
+  # API keys live in api_clients (`make api-key`); limits are counted in
+  # Redis. Search and highlighting need the ml profile.
+  # ---------------------------------------------------------------------------
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    image: safestream/api-gateway:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [core, dev]
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: api-gateway
+      SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
+      ENVIRONMENT: ${ENVIRONMENT:?}
+      LOG_LEVEL: ${LOG_LEVEL:?}
+      OTEL_ENABLED: ${OTEL_ENABLED:?}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      GATEWAY_HTTP_PORT: ${GATEWAY_HTTP_PORT:?}
+      GATEWAY_ALLOWED_ORIGINS: ${GATEWAY_ALLOWED_ORIGINS:?}
+      GATEWAY_RATE_LIMIT_FAIL_OPEN: ${GATEWAY_RATE_LIMIT_FAIL_OPEN:?}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_CLIENT_ID: api-gateway
+      KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:?}
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:?}
+      KAFKA_SASL_USERNAME: api-gateway
+      KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_API_GATEWAY:?}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: '5432'
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_USER: safestream_api_gateway
+      POSTGRES_PASSWORD: ${POSTGRES_ROLE_PASSWORD_API_GATEWAY:?}
+      REDIS_HOST: redis
+      REDIS_PORT: '6379'
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_REGION: ${S3_REGION:?}
+      S3_ACCESS_KEY_ID: ${GATEWAY_S3_ACCESS_KEY_ID:?}
+      S3_SECRET_ACCESS_KEY: ${GATEWAY_S3_SECRET_ACCESS_KEY:?}
+      S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
+      EMBEDDING_URL: http://embedding-worker:${WORKER_HTTP_PORT:?}
+      EMBEDDING_TOKEN: ${EMBEDDING_API_TOKEN:?}
+      EXPLAIN_URL: http://nlp-worker:${WORKER_HTTP_PORT:?}
+      EXPLAIN_TOKEN: ${EXPLAIN_API_TOKEN:?}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_READ_ONLY_API_KEY:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${GATEWAY_HTTP_HOST_PORT:?}:${GATEWAY_HTTP_PORT:?}'
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, urllib.request;
+          urllib.request.urlopen(
+          f"http://127.0.0.1:{os.environ['GATEWAY_HTTP_PORT']}/readyz", timeout=4)
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 512M }
+    logging: *logging
+    restart: unless-stopped
 
-    # ---------------------------------------------------------------------------
-    # ui: the triage, search and MLOps views (ADR-0019). nginx serves the
-    # bundle and proxies /v1 and /ws to the api-gateway, so the browser talks
-    # to one origin (listed in GATEWAY_ALLOWED_ORIGINS).
-    # ---------------------------------------------------------------------------
-    ui:
-        build:
-            context: .
-            dockerfile: ui/Dockerfile
-        image: safestream/ui:${SAFESTREAM_IMAGE_TAG:?}
-        profiles: [core, dev]
-        depends_on:
-            api-gateway:
-                condition: service_started
-        environment:
-            UI_HTTP_PORT: ${UI_HTTP_PORT:?}
-            API_GATEWAY_URL: http://api-gateway:${GATEWAY_HTTP_PORT:?}
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${UI_HTTP_HOST_PORT:?}:${UI_HTTP_PORT:?}"
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                [
-                    "CMD-SHELL",
-                    "wget -q -O /dev/null http://127.0.0.1:$${UI_HTTP_PORT}/healthz",
-                ]
-        deploy:
-            resources:
-                limits: { cpus: "0.5", memory: 128M }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # ui: the triage, search and MLOps views (ADR-0019). nginx serves the
+  # bundle and proxies /v1 and /ws to the api-gateway, so the browser talks
+  # to one origin (listed in GATEWAY_ALLOWED_ORIGINS).
+  # ---------------------------------------------------------------------------
+  ui:
+    build:
+      context: .
+      dockerfile: ui/Dockerfile
+    image: safestream/ui:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [core, dev]
+    depends_on:
+      api-gateway:
+        condition: service_started
+    environment:
+      UI_HTTP_PORT: ${UI_HTTP_PORT:?}
+      API_GATEWAY_URL: http://api-gateway:${GATEWAY_HTTP_PORT:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${UI_HTTP_HOST_PORT:?}:${UI_HTTP_PORT:?}'
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        [
+          'CMD-SHELL',
+          'wget -q -O /dev/null http://127.0.0.1:$${UI_HTTP_PORT}/healthz',
+        ]
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 128M }
+    logging: *logging
+    restart: unless-stopped
 
-    # ---------------------------------------------------------------------------
-    # ml profile: inference workers (Phases 2-3). Each consumes content.raw in its
-    # own consumer group, stores results in model_results and publishes them to
-    # its results topic; never to content.decisions (rule 4).
-    # Models come from models.yaml; Hub weights are cached in `hf_cache`, local
-    # fine-tuned models are mounted from MODELS_HOST_DIR at /models.
-    # ---------------------------------------------------------------------------
-    nlp-worker:
-        build:
-            context: .
-            dockerfile: services/nlp-worker/Dockerfile
-        image: safestream/nlp-worker:${SAFESTREAM_IMAGE_TAG:?}
-        profiles: [ml]
-        depends_on:
-            redpanda-init:
-                condition: service_completed_successfully
-            db-migrate:
-                condition: service_completed_successfully
-        environment:
-            <<: *worker-environment
-            SERVICE_NAME: nlp-worker
-            KAFKA_CLIENT_ID: nlp-worker
-            KAFKA_CONSUMER_GROUP_ID: nlp-worker
-            WORKER_TORCH_THREADS: ${NLP_TORCH_THREADS:-}
-            # POST /v1/explain (word highlighting for the api-gateway).
-            WORKER_EXPLAIN_TOKEN: ${EXPLAIN_API_TOKEN:?}
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${NLP_WORKER_HTTP_HOST_PORT:?}:${WORKER_HTTP_PORT:?}"
-        volumes: &worker-volumes
-            - ./shared/config:/config:ro
-            - type: bind
-              source: ${MODELS_HOST_DIR:?}
-              target: /models
-              read_only: true
-              bind:
-                  create_host_path: true
-            - hf_cache:/cache/huggingface
-        healthcheck:
-            <<: *healthcheck-timing
-            # The first start downloads the model (~450 MB); give it time.
-            start_period: 900s
-            test: *python-readyz
-        deploy:
-            resources:
-                limits: { cpus: "2.0", memory: 2G }
-        logging: *logging
-        restart: unless-stopped
+  # ---------------------------------------------------------------------------
+  # ml profile: inference workers (Phases 2-3). Each consumes content.raw in its
+  # own consumer group, stores results in model_results and publishes them to
+  # its results topic; never to content.decisions (rule 4).
+  # Models come from models.yaml; Hub weights are cached in `hf_cache`, local
+  # fine-tuned models are mounted from MODELS_HOST_DIR at /models.
+  # ---------------------------------------------------------------------------
+  nlp-worker:
+    build:
+      context: .
+      dockerfile: services/nlp-worker/Dockerfile
+    image: safestream/nlp-worker:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [ml]
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *worker-environment
+      SERVICE_NAME: nlp-worker
+      KAFKA_CLIENT_ID: nlp-worker
+      KAFKA_CONSUMER_GROUP_ID: nlp-worker
+      KAFKA_SASL_USERNAME: nlp-worker
+      KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_NLP_WORKER:?}
+      POSTGRES_USER: safestream_nlp_worker
+      POSTGRES_PASSWORD: ${POSTGRES_ROLE_PASSWORD_NLP_WORKER:?}
+      WORKER_TORCH_THREADS: ${NLP_TORCH_THREADS:-}
+      # POST /v1/explain (word highlighting for the api-gateway).
+      WORKER_EXPLAIN_TOKEN: ${EXPLAIN_API_TOKEN:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${NLP_WORKER_HTTP_HOST_PORT:?}:${WORKER_HTTP_PORT:?}'
+    volumes: &worker-volumes
+      - ./shared/config:/config:ro
+      - type: bind
+        source: ${MODELS_HOST_DIR:?}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: true
+      - hf_cache:/cache/huggingface
+    healthcheck:
+      <<: *healthcheck-timing
+      # The first start downloads the model (~450 MB); give it time.
+      start_period: 900s
+      test: *python-readyz
+    deploy:
+      resources:
+        limits: { cpus: '2.0', memory: 2G }
+    logging: *logging
+    restart: unless-stopped
 
-    cv-worker:
-        build:
-            context: .
-            dockerfile: services/cv-worker/Dockerfile
-        image: safestream/cv-worker:${SAFESTREAM_IMAGE_TAG:?}
-        profiles: [ml]
-        depends_on:
-            redpanda-init:
-                condition: service_completed_successfully
-            db-migrate:
-                condition: service_completed_successfully
-            minio-init:
-                condition: service_completed_successfully
-        environment:
-            <<: *worker-environment
-            SERVICE_NAME: cv-worker
-            KAFKA_CLIENT_ID: cv-worker
-            KAFKA_CONSUMER_GROUP_ID: cv-worker
-            WORKER_TORCH_THREADS: ${CV_TORCH_THREADS:-}
-            S3_ENDPOINT_URL: http://minio:9000
-            S3_REGION: ${S3_REGION:?}
-            S3_ACCESS_KEY_ID: ${CV_S3_ACCESS_KEY_ID:?}
-            S3_SECRET_ACCESS_KEY: ${CV_S3_SECRET_ACCESS_KEY:?}
-            S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${CV_WORKER_HTTP_HOST_PORT:?}:${WORKER_HTTP_PORT:?}"
-        volumes: *worker-volumes
-        healthcheck:
-            <<: *healthcheck-timing
-            start_period: 900s
-            test: *python-readyz
-        deploy:
-            resources:
-                limits: { cpus: "2.0", memory: 2G }
-        logging: *logging
-        restart: unless-stopped
+  cv-worker:
+    build:
+      context: .
+      dockerfile: services/cv-worker/Dockerfile
+    image: safestream/cv-worker:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [ml]
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *worker-environment
+      SERVICE_NAME: cv-worker
+      KAFKA_CLIENT_ID: cv-worker
+      KAFKA_CONSUMER_GROUP_ID: cv-worker
+      KAFKA_SASL_USERNAME: cv-worker
+      KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_CV_WORKER:?}
+      POSTGRES_USER: safestream_cv_worker
+      POSTGRES_PASSWORD: ${POSTGRES_ROLE_PASSWORD_CV_WORKER:?}
+      WORKER_TORCH_THREADS: ${CV_TORCH_THREADS:-}
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_REGION: ${S3_REGION:?}
+      S3_ACCESS_KEY_ID: ${CV_S3_ACCESS_KEY_ID:?}
+      S3_SECRET_ACCESS_KEY: ${CV_S3_SECRET_ACCESS_KEY:?}
+      S3_BUCKET_RAW_MEDIA: ${S3_BUCKET_RAW_MEDIA:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${CV_WORKER_HTTP_HOST_PORT:?}:${WORKER_HTTP_PORT:?}'
+    volumes: *worker-volumes
+    healthcheck:
+      <<: *healthcheck-timing
+      start_period: 900s
+      test: *python-readyz
+    deploy:
+      resources:
+        limits: { cpus: '2.0', memory: 2G }
+    logging: *logging
+    restart: unless-stopped
 
-    # embedding-worker: sentence embeddings into Qdrant (the only writer) plus
-    # the nearest already-sanctioned neighbours on content.embedding.results;
-    # follows content.decisions to keep each point's verdict current, and
-    # serves POST /v1/embed (bearer token) for the api-gateway (ADR-0016).
-    embedding-worker:
-        build:
-            context: .
-            dockerfile: services/embedding-worker/Dockerfile
-        image: safestream/embedding-worker:${SAFESTREAM_IMAGE_TAG:?}
-        profiles: [ml]
-        depends_on:
-            redpanda-init:
-                condition: service_completed_successfully
-            db-migrate:
-                condition: service_completed_successfully
-            qdrant:
-                condition: service_healthy
-        environment:
-            <<: *worker-environment
-            SERVICE_NAME: embedding-worker
-            KAFKA_CLIENT_ID: embedding-worker
-            KAFKA_CONSUMER_GROUP_ID: embedding-worker
-            WORKER_TORCH_THREADS: ${EMBEDDING_TORCH_THREADS:-}
-            WORKER_EMBED_TOKEN: ${EMBEDDING_API_TOKEN:?}
-            WORKER_NEIGHBOUR_MIN_SIMILARITY: ${EMBEDDING_NEIGHBOUR_MIN_SIMILARITY:?}
-            QDRANT_URL: http://qdrant:6333
-            QDRANT_API_KEY: ${QDRANT_API_KEY:?}
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${EMBEDDING_WORKER_HTTP_HOST_PORT:?}:${WORKER_HTTP_PORT:?}"
-        volumes: *worker-volumes
-        healthcheck:
-            <<: *healthcheck-timing
-            # First start downloads the model (~90 MB).
-            start_period: 900s
-            test: *python-readyz
-        deploy:
-            resources:
-                limits: { cpus: "2.0", memory: 2G }
-        logging: *logging
-        restart: unless-stopped
+  # embedding-worker: sentence embeddings into Qdrant (the only writer) plus
+  # the nearest already-sanctioned neighbours on content.embedding.results;
+  # follows content.decisions to keep each point's verdict current, and
+  # serves POST /v1/embed (bearer token) for the api-gateway (ADR-0016).
+  embedding-worker:
+    build:
+      context: .
+      dockerfile: services/embedding-worker/Dockerfile
+    image: safestream/embedding-worker:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [ml]
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+    environment:
+      <<: *worker-environment
+      SERVICE_NAME: embedding-worker
+      KAFKA_CLIENT_ID: embedding-worker
+      KAFKA_CONSUMER_GROUP_ID: embedding-worker
+      KAFKA_SASL_USERNAME: embedding-worker
+      KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_EMBEDDING_WORKER:?}
+      POSTGRES_USER: safestream_embedding_worker
+      POSTGRES_PASSWORD: ${POSTGRES_ROLE_PASSWORD_EMBEDDING_WORKER:?}
+      WORKER_TORCH_THREADS: ${EMBEDDING_TORCH_THREADS:-}
+      WORKER_EMBED_TOKEN: ${EMBEDDING_API_TOKEN:?}
+      WORKER_NEIGHBOUR_MIN_SIMILARITY: ${EMBEDDING_NEIGHBOUR_MIN_SIMILARITY:?}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${EMBEDDING_WORKER_HTTP_HOST_PORT:?}:${WORKER_HTTP_PORT:?}'
+    volumes: *worker-volumes
+    healthcheck:
+      <<: *healthcheck-timing
+      # First start downloads the model (~90 MB).
+      start_period: 900s
+      test: *python-readyz
+    deploy:
+      resources:
+        limits: { cpus: '2.0', memory: 2G }
+    logging: *logging
+    restart: unless-stopped
 
-    # ---------------------------------------------------------------------------
-    # dev profile: Redpanda Console for browsing topics and messages.
-    # ---------------------------------------------------------------------------
-    redpanda-console:
-        image: redpandadata/console:v2.8.5
-        profiles: [dev]
-        depends_on:
-            redpanda:
-                condition: service_healthy
-        environment:
-            KAFKA_BROKERS: redpanda:9092
-        ports:
-            - "${HOST_BIND_ADDRESS:?}:${REDPANDA_CONSOLE_HOST_PORT:?}:8080"
-        healthcheck:
-            <<: *healthcheck-timing
-            test:
-                [
-                    "CMD-SHELL",
-                    "wget -q --spider http://127.0.0.1:8080/admin/health",
-                ]
-        deploy:
-            resources:
-                limits: { cpus: "0.5", memory: 256M }
-        logging: *logging
-        restart: unless-stopped
+  # mlops-worker: stores content.ground_truth (its only consumer, ADR-0009),
+  # checks the served models for drift and quality, and applies the retention
+  # policy (ADR-0021, ADR-0022).
+  mlops-worker:
+    build:
+      context: .
+      dockerfile: services/mlops-worker/Dockerfile
+    image: safestream/mlops-worker:${SAFESTREAM_IMAGE_TAG:?}
+    profiles: [ml]
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+    environment:
+      SERVICE_NAME: mlops-worker
+      SERVICE_VERSION: ${SAFESTREAM_IMAGE_TAG:?}
+      ENVIRONMENT: ${ENVIRONMENT:?}
+      LOG_LEVEL: ${LOG_LEVEL:?}
+      OTEL_ENABLED: ${OTEL_ENABLED:?}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_CLIENT_ID: mlops-worker
+      KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:?}
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:?}
+      KAFKA_SASL_USERNAME: mlops-worker
+      KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_MLOPS_WORKER:?}
+      KAFKA_CONSUMER_GROUP_ID: mlops-worker
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: '5432'
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_USER: safestream_mlops_worker
+      POSTGRES_PASSWORD: ${POSTGRES_ROLE_PASSWORD_MLOPS_WORKER:?}
+      MLOPS_HTTP_PORT: ${MLOPS_HTTP_PORT:?}
+      MLOPS_INTERVAL_S: ${MLOPS_INTERVAL_S:?}
+      MLOPS_WINDOW_MINUTES: ${MLOPS_WINDOW_MINUTES:?}
+      MLOPS_BASELINE_SIZE: ${MLOPS_BASELINE_SIZE:?}
+      MLOPS_MIN_SAMPLES: ${MLOPS_MIN_SAMPLES:?}
+      MLOPS_MIN_LABELLED: ${MLOPS_MIN_LABELLED:?}
+      MLOPS_MIN_F1: ${MLOPS_MIN_F1:?}
+      MLOPS_RETENTION_INTERVAL_S: ${MLOPS_RETENTION_INTERVAL_S:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${MLOPS_WORKER_HTTP_HOST_PORT:?}:${MLOPS_HTTP_PORT:?}'
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, urllib.request;
+          urllib.request.urlopen(
+          f"http://127.0.0.1:{os.environ['MLOPS_HTTP_PORT']}/readyz", timeout=4)
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 384M }
+    logging: *logging
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # observability profile (ADR-0008, ADR-0020). Services send all telemetry to
+  # the Collector, which fans it out; Grafana reads the three backends.
+  #
+  # The Collector, Loki and Tempo images contain nothing but their binary, so
+  # Compose cannot probe them from inside; `make health` asks for their
+  # readiness from the Grafana container instead.
+  # ---------------------------------------------------------------------------
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    profiles: [observability]
+    depends_on: [tempo, loki]
+    command: ['--config=/etc/otelcol/config.yaml']
+    volumes:
+      - ./infra/observability/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+    logging: *logging
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:2.10.11
+    profiles: [observability]
+    command: ['-config.file=/etc/tempo/tempo.yaml']
+    volumes:
+      - ./infra/observability/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 512M }
+    logging: *logging
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.6.24
+    profiles: [observability]
+    command: ['-config.file=/etc/loki/loki.yaml']
+    volumes:
+      - ./infra/observability/loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki_data:/loki
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 512M }
+    logging: *logging
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.13.7
+    profiles: [observability]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${PROMETHEUS_HOST_PORT:?}:9090'
+    volumes:
+      - ./infra/observability/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      <<: *healthcheck-timing
+      test: ['CMD-SHELL', 'wget -q -O /dev/null http://127.0.0.1:9090/-/ready']
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 512M }
+    logging: *logging
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.4.18
+    profiles: [observability]
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: 'false'
+      GF_PLUGINS_PREINSTALL_DISABLED: 'true'
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/pipeline.json
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${GRAFANA_HOST_PORT:?}:3000'
+    volumes:
+      - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    healthcheck:
+      <<: *healthcheck-timing
+      test:
+        ['CMD-SHELL', 'wget -q -O /dev/null http://127.0.0.1:3000/api/health']
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 512M }
+    logging: *logging
+    restart: unless-stopped
+
+  # MLflow: experiment tracking and the model registry (ADR-0021). Metadata in
+  # its own PostgreSQL database, artifacts in its own bucket; clients talk only
+  # to this server and hold no credentials for either.
+  mlflow:
+    build:
+      context: infra/docker/mlflow
+    image: safestream/mlflow:3.19.0
+    profiles: [observability]
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql://mlflow:${POSTGRES_ROLE_PASSWORD_MLFLOW:?}@postgres:5432/mlflow
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_DEFAULT_REGION: ${S3_REGION:?}
+      AWS_ACCESS_KEY_ID: ${MLFLOW_S3_ACCESS_KEY_ID:?}
+      AWS_SECRET_ACCESS_KEY: ${MLFLOW_S3_SECRET_ACCESS_KEY:?}
+    command:
+      - --host=0.0.0.0
+      - --port=5000
+      - --workers=1
+      - --serve-artifacts
+      - --artifacts-destination=s3://${S3_BUCKET_MLFLOW:?}
+      # Refuse other Host headers, so a web page cannot reach the server
+      # through DNS rebinding.
+      - --allowed-hosts=mlflow:5000,${HOST_BIND_ADDRESS:?}:${MLFLOW_HOST_PORT:?},localhost:${MLFLOW_HOST_PORT:?},127.0.0.1:5000
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${MLFLOW_HOST_PORT:?}:5000'
+    healthcheck:
+      <<: *healthcheck-timing
+      # The first start creates MLflow's tables.
+      start_period: 120s
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen("http://127.0.0.1:5000/health", timeout=4)
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 1G }
+    logging: *logging
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # dev profile: Redpanda Console for browsing topics and messages.
+  # ---------------------------------------------------------------------------
+  redpanda-console:
+    image: redpandadata/console:v2.8.5
+    profiles: [dev]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_SASL_ENABLED: 'true'
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:?}
+      KAFKA_SASL_USERNAME: safestream-admin
+      KAFKA_SASL_PASSWORD: ${KAFKA_ADMIN_PASSWORD:?}
+    ports:
+      - '${HOST_BIND_ADDRESS:?}:${REDPANDA_CONSOLE_HOST_PORT:?}:8080'
+    healthcheck:
+      <<: *healthcheck-timing
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:8080/admin/health']
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+    logging: *logging
+    restart: unless-stopped
 
 volumes:
-    redpanda_data:
-    postgres_data:
-    qdrant_data:
-    redis_data:
-    minio_data:
-    hf_cache:
+  redpanda_data:
+  postgres_data:
+  qdrant_data:
+  redis_data:
+  minio_data:
+  hf_cache:
+  tempo_data:
+  loki_data:
+  prometheus_data:
+  grafana_data:

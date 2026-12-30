@@ -12,8 +12,7 @@ safestream-ai/
 ├── ARCHITECTURE.md                 ✅
 ├── PROJECT_STRUCTURE.md            ✅
 ├── ROADMAP.md                      ✅
-├── docker-compose.yml              ✅  profiles: core, dev, ml (observability later)
-├── docker-compose.observability.yml
+├── docker-compose.yml              ✅  profiles: core, dev, ml, observability
 ├── .env.example                    ✅  every Compose variable, documented
 ├── .dockerignore                   ✅
 ├── Makefile                        ✅  sync, lint, test, up, smoke, api-key, ui-ci, ...
@@ -80,6 +79,15 @@ safestream-ai/
 │   │   ├── pyproject.toml                    ✅
 │   │   ├── Dockerfile                        ✅
 │   │   └── tests/                            ✅
+│   ├── mlops-worker/                         ✅  monitoring and retention (ADR-0021, ADR-0022)
+│   │   ├── mlops_worker/                     ✅
+│   │   │   ├── __main__.py                   ✅  entry point (uvicorn)
+│   │   │   ├── app.py                        ✅  ground-truth consumer, monitor and retention loops
+│   │   │   ├── config.py                     ✅  MLOPS_* settings
+│   │   │   └── monitor.py                    ✅  baselines, drift, quality, recommendations
+│   │   ├── pyproject.toml                    ✅
+│   │   ├── Dockerfile                        ✅  no PyTorch
+│   │   └── tests/                            ✅
 │   └── decision-engine/                      ✅
 │       ├── decision_engine/                  ✅
 │       │   ├── __main__.py                   ✅  entry point (uvicorn)
@@ -94,7 +102,8 @@ safestream-ai/
 ├── ml/                                   ✅  safestream-ml package
 │   ├── safestream_ml/
 │   │   ├── config.py                         ✅  models.yaml schema, label mapping
-│   │   ├── loading.py                        ✅  hf:// and file:// sources
+│   │   ├── loading.py                        ✅  hf://, models:/ and file:// sources
+│   │   ├── registry.py                       ✅  MLflow: register, gates, promote, pinned fetch
 │   │   ├── testing.py                        ✅  tiny random models (tests, CI)
 │   │   ├── inference/
 │   │   │   ├── nlp_predictor.py              ✅  TextClassifier, occlusion explain()
@@ -107,21 +116,21 @@ safestream-ai/
 │   │   │   └── embedding_eval.py
 │   │   └── evaluation/
 │   │       ├── metrics.py                    ✅  ROC-AUC, P/R/F1
-│   │       ├── confusion_matrix.py
-│   │       └── drift.py
+│   │       ├── confusion_matrix.py           ✅  matrices and recommendations
+│   │       └── drift.py                      ✅  PSI and Kolmogorov-Smirnov
 │   ├── tests/                                ✅
-│   ├── pyproject.toml                        ✅  CPU-only torch index
+│   ├── pyproject.toml                        ✅  extras: inference (CPU torch), registry (MLflow)
 │   └── notebooks/
 ├── ui/                                   ✅  React 19 + Vite 8 + Tailwind 4 (ADR-0019)
 │   ├── src/
 │   │   ├── api/                              ✅  types.ts (gateway bodies), client.ts (Api, key store)
 │   │   ├── lib/                              ✅  severity, highlight, queue, keys, format
 │   │   ├── hooks/                            ✅  useStream (WS + reconnect), useHotkeys
-│   │   ├── components/                       ✅  VerdictTag, ScoreBars, HighlightedText, ImagePreview, ...
+│   │   ├── components/                       ✅  VerdictTag, ScoreBars, HighlightedText, ModelHealth, ...
 │   │   ├── views/
 │   │   │   ├── TriageView.tsx                ✅  queue + focused item + keyboard actions
 │   │   │   ├── SemanticSearchView.tsx        ✅
-│   │   │   ├── MLOpsView.tsx                 ✅  skeleton over /v1/metrics/summary
+│   │   │   ├── MLOpsView.tsx                 ✅  metrics, model health, lineage
 │   │   │   └── LoginView.tsx                 ✅
 │   │   ├── test/                             ✅  Vitest setup + fixtures (FakeSocket)
 │   │   ├── App.tsx, main.tsx, index.css      ✅  shell, theme tokens (Tailwind 4 @theme)
@@ -137,19 +146,18 @@ safestream-ai/
 ├── infra/
 │   ├── docker/
 │   │   ├── minio/Dockerfile                  ✅  MinIO + mc from source (ADR-0012)
-│   │   ├── postgres/
-│   │   ├── redpanda/
-│   │   ├── qdrant/
-│   │   └── redis/
-│   ├── observability/
-│   │   ├── otel-collector/
-│   │   ├── prometheus/
-│   │   ├── grafana/
-│   │   ├── loki/
-│   │   └── tempo/
+│   │   └── mlflow/Dockerfile                 ✅  MLflow + PostgreSQL and S3 drivers
+│   ├── observability/                    ✅  (ADR-0008, ADR-0020)
+│   │   ├── otel-collector/config.yaml        ✅  OTLP in; Tempo, Prometheus, Loki out
+│   │   ├── prometheus/                       ✅  prometheus.yml, alerts.yml
+│   │   ├── loki/loki.yaml                    ✅
+│   │   ├── tempo/tempo.yaml                  ✅
+│   │   └── grafana/                          ✅  provisioning/, dashboards/{pipeline,models}.json
+│   ├── redpanda/bootstrap.yaml           ✅  SASL and superuser from the first start
 │   └── scripts/
 │       ├── init-topics.sh                    ✅  topics + auto-create off (redpanda-init)
-│       ├── init-buckets.sh                   ✅  buckets + per-service identities (minio-init)
+│       ├── init-acls.sh                      ✅  one Kafka user per service + ACLs (redpanda-init)
+│       ├── init-buckets.sh                   ✅  buckets, identities, expiry (minio-init)
 │       ├── healthcheck.sh                    ✅  host-side stack health summary
 │       ├── check-image-sources.sh            ✅  images contain the checked-out code
 │       └── seed-db.sh
@@ -172,8 +180,9 @@ safestream-ai/
 │   │   │   ├── clients.py                    ✅  api_clients repository
 │   │   │   ├── audit.py                      ✅  audit_reviews + decision read model (queue)
 │   │   │   ├── metrics.py                    ✅  MLOps summary queries
-│   │   │   ├── roles.py                      ✅  least-privilege app role
-│   │   │   ├── settings.py                   ✅  POSTGRES_* settings
+│   │   │   ├── mlops.py                      ✅  lineage, ground truth, reports, retention
+│   │   │   ├── roles.py                      ✅  one least-privilege role per service
+│   │   │   ├── settings.py                   ✅  POSTGRES_* and RETENTION_* settings
 │   │   │   ├── cli.py                        ✅  safestream-db migrate|current|check
 │   │   │   └── migrations/versions/          ✅  Alembic revisions
 │   │   ├── tests/                            ✅
@@ -191,6 +200,10 @@ safestream-ai/
 │   │   │   ├── internal_auth.py              ✅  bearer-token guard for internal endpoints
 │   │   │   ├── logging.py                    ✅  JSON logs + trace ids
 │   │   │   ├── tracing.py                    ✅  OTel provider + Kafka propagation
+│   │   │   ├── telemetry.py                  ✅  configure_telemetry(): logs, traces, metrics
+│   │   │   ├── metrics.py                    ✅  every metric the services emit
+│   │   │   ├── http.py                       ✅  request span + latency middleware
+│   │   │   ├── redaction.py                  ✅  Redactor hook + PatternRedactor
 │   │   │   ├── schemas.py                    ✅  contract models + validation + `check`
 │   │   │   ├── kafka.py                      ✅  ContractProducer + topic readiness
 │   │   │   ├── consumer.py                   ✅  ContractConsumer: retries, DLQ, commits
@@ -204,6 +217,7 @@ safestream-ai/
 │   │   └── pyproject.toml                    ✅
 │   └── config/
 │       ├── policies.yaml                     ✅  versioned moderation policy (ADR-0015)
+│       ├── promotion.yaml                    ✅  gates for a new champion model (ADR-0021)
 │       └── models.yaml                       ✅  models served by the workers (ADR-0013)
 ├── tests/
 │   ├── unit/
@@ -212,14 +226,17 @@ safestream-ai/
 │   │   ├── test_phase2_workers.py            ✅  Phase 2 exit criteria
 │   │   ├── test_phase3_decisions.py          ✅  Phase 3 exit criteria
 │   │   ├── test_phase4_api.py                ✅  Phase 4 exit criteria (UI, auth, limits, reviews)
+│   │   ├── test_phase5_observability.py      ✅  dashboards, traces, logs, alerts
+│   │   ├── test_phase5_mlops.py              ✅  lineage, model health, MLflow registry
+│   │   ├── test_phase5_security.py           ✅  Kafka ACLs, roles, PII, retention
 │   │   ├── stack.py                          ✅  shared helpers (env, Kafka, Postgres, API keys, HTTP)
 │   │   ├── test_db_results.py                ✅  migrations, repository, privileges
 │   │   └── make_jigsaw_csv.py                ✅  generated Jigsaw-format CSV
-│   ├── e2e/
 │   └── load/                                 ✅
 │       └── latency_report.py                 ✅  p50/p95/p99 per worker and event-to-decision
 └── docs/
     ├── adr/                                  ✅  architecture decision records
+    ├── security-checklist.md                 ✅  controls, how each is verified, what is open
     ├── runbooks/
     └── api/
 ```
@@ -244,11 +261,16 @@ safestream-ai/
 - The moderation policy is configuration (`shared/config/policies.yaml`,
   ADR-0015); changing it requires a new `version`.
 - Models are configuration (`shared/config/models.yaml`, ADR-0013). Hub models
-  are pinned to a commit; local models live under `data/models/`, must be
-  world-readable (the training scripts ensure it) and are mounted at `/models`.
+  are pinned to a commit, MLflow versions to a SHA-256. Changing an entry needs
+  a new `version`; workers refuse to reuse one (ADR-0021). Local models live
+  under `data/models/`, must be world-readable (the training scripts ensure it)
+  and are mounted at `/models`.
 - Schema changes are Alembic revisions in `shared/db/safestream_db/migrations`;
   `safestream-db check` must report no drift. Services never connect as the
-  database owner.
+  database owner: a new table or service needs a line in `roles.py`, and a new
+  topic or consumer one in `infra/scripts/init-acls.sh`.
+- Metrics are declared only in `safestream_common/metrics.py`. Labels never hold
+  ids, client names or text.
 - Shared contracts live in `shared/schemas` and are versioned; every change
   bumps `schema_version` and updates all producers and consumers (rule 3).
 - Every schema has `valid/` and `invalid/` examples; `make schemas-check` fails

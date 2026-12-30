@@ -3,10 +3,12 @@
 
 Everything is computed from the system of record (decisions, reviews,
 results, content), so the numbers match what an audit would find. The
-overturn rate is the share of human reviews that changed the verdict: the
-first proxy for false positives and negatives until Phase 5 evaluation.
+overturn rate is the share of reviewed blocks and allows that a person
+reversed: a second opinion next to the ground-truth evaluation in
+`model_reports`.
 """
 
+from collections import Counter
 from typing import Any
 
 from sqlalchemy import text
@@ -21,9 +23,11 @@ _DECISIONS = text(
 )
 _REVIEWS = text(
     """
-    SELECT action, count(*) AS n FROM audit_reviews
-    WHERE created_at >= now() - make_interval(mins => :minutes)
-    GROUP BY action
+    SELECT a.action, d.decision = 'review_required' AS undecided,
+           count(*) AS n
+    FROM audit_reviews a JOIN decisions d ON d.event_id = a.decision_event_id
+    WHERE a.created_at >= now() - make_interval(mins => :minutes)
+    GROUP BY 1, 2
     """
 )
 _QUEUE = text(
@@ -37,6 +41,9 @@ _QUEUE = text(
         ORDER BY a.created_at DESC, a.event_id DESC LIMIT 1
     ) r ON true
     WHERE d.decision = 'review_required'
+      AND (d.created_at > now() - interval '1 day' OR EXISTS (
+          SELECT 1 FROM content_events c
+          WHERE c.idempotency_key = d.idempotency_key))
     """
 )
 _LATENCY = text(
@@ -97,8 +104,16 @@ async def summary(
             by_decision.get(row["decision"], 0) + row["n"]
         )
         by_reason[row["reason"]] = by_reason.get(row["reason"], 0) + row["n"]
-    actions = {row["action"]: int(row["n"]) for row in reviews}
-    closed = actions.get("confirm", 0) + actions.get("overturn", 0)
+    actions: Counter[str] = Counter()
+    # Resolving `review_required` is recorded as an overturn, but it settles an
+    # open question instead of contradicting the machine; it says nothing
+    # about how often the machine is wrong.
+    checked: Counter[str] = Counter()
+    for row in reviews:
+        actions[row["action"]] += row["n"]
+        if not row["undecided"]:
+            checked[row["action"]] += row["n"]
+    closed = checked["confirm"] + checked["overturn"]
     return {
         "window_minutes": window_minutes,
         "decisions": {
@@ -110,9 +125,7 @@ async def summary(
             "total": sum(actions.values()),
             "by_action": actions,
             "overturn_rate": (
-                round(actions.get("overturn", 0) / closed, 4)
-                if closed
-                else None
+                round(checked["overturn"] / closed, 4) if closed else None
             ),
         },
         "queue": {

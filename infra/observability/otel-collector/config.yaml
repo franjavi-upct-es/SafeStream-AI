@@ -1,0 +1,64 @@
+# infra/observability/otel-collector/config.yaml
+# One OTLP endpoint for every service; one backend per signal (ADR-0008):
+#   traces -> Tempo    metrics -> Prometheus (scraped here)    logs -> Loki
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  # Refuse data before running out of memory; services then drop telemetry,
+  # never work.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+exporters:
+  otlp_grpc/tempo:
+    endpoint: tempo:4317
+    sending_queue: &batched
+      batch:
+        flush_timeout: 2s
+        min_size: 1000
+        sizer: items
+    tls:
+      insecure: true
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+    sending_queue: *batched
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    # `job` = service.name, `instance` = service.instance.id
+    # Drop series of a service that stopped reporting.
+    metric_expiration: 5m
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp_grpc/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp_http/loki]

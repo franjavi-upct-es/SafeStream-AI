@@ -28,7 +28,12 @@ from safestream_common.schemas import (
 )
 from safestream_db.cli import check, current, migrate
 from safestream_db.results import PostgresResultRepository, create_engine
-from safestream_db.settings import AppRoleSettings, DatabaseSettings
+from safestream_db.roles import SERVICE_GRANTS, role_name
+from safestream_db.settings import (
+    DatabaseSettings,
+    RetentionSettings,
+    RoleSettings,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -64,30 +69,38 @@ def owner() -> Iterator[DatabaseSettings]:
 
 
 @pytest.fixture(scope="module")
-def role() -> AppRoleSettings:
-    return AppRoleSettings(
-        app_user=f"it_app_{uuid.uuid4().hex[:8]}",
-        app_password="integration-test-password",  # type: ignore[arg-type]
-    )
+def roles() -> RoleSettings:
+    """The stack's own passwords: roles belong to the server, not to a
+    database, so migrating the scratch one must leave them as they are."""
+    return RoleSettings()  # type: ignore[call-arg]
+
+
+RETENTION = RetentionSettings(content_days=30, review_days=184)
 
 
 @pytest.fixture(scope="module")
 def app_settings(
-    owner: DatabaseSettings, role: AppRoleSettings
-) -> Iterator[DatabaseSettings]:
-    assert asyncio.run(migrate(owner, role)) == "0003"
-    yield owner.model_copy(
-        update={"user": role.app_user, "password": role.app_password}
+    owner: DatabaseSettings, roles: RoleSettings
+) -> DatabaseSettings:
+    """The migrated scratch database, as its owner.
+
+    Repository tests use it for everything; what each service's role may do is
+    tested on its own below.
+    """
+    env("POSTGRES_ROLE_PASSWORD_NLP_WORKER")
+    assert asyncio.run(migrate(owner, roles, RETENTION)) == "0004"
+    return owner
+
+
+def as_service(
+    owner: DatabaseSettings, roles: RoleSettings, service: str
+) -> DatabaseSettings:
+    return owner.model_copy(
+        update={
+            "user": role_name(service),
+            "password": getattr(roles, service),
+        }
     )
-
-    async def drop_role() -> None:
-        engine = create_async_engine(owner.url())
-        async with engine.begin() as conn:
-            await conn.execute(text(f'DROP OWNED BY "{role.app_user}"'))
-            await conn.execute(text(f'DROP ROLE "{role.app_user}"'))
-        await engine.dispose()
-
-    asyncio.run(drop_role())
 
 
 def result_for(event: ContentEvent, **overrides: object) -> ModelResult:
@@ -107,11 +120,11 @@ def result_for(event: ContentEvent, **overrides: object) -> ModelResult:
 
 def test_migrate_is_idempotent_and_schema_matches_models(
     owner: DatabaseSettings,
-    role: AppRoleSettings,
+    roles: RoleSettings,
     app_settings: DatabaseSettings,
 ) -> None:
-    assert asyncio.run(migrate(owner, role)) == "0003"
-    assert asyncio.run(current(owner)) == "0003"
+    assert asyncio.run(migrate(owner, roles, RETENTION)) == "0004"
+    assert asyncio.run(current(owner)) == "0004"
     assert asyncio.run(check(owner)) == []
 
 
@@ -162,25 +175,113 @@ def test_concurrent_saves_store_exactly_one_row(
     asyncio.run(scenario())
 
 
-def test_app_role_cannot_update_or_delete(
+async def actual_grants(
+    owner: DatabaseSettings,
+) -> dict[str, dict[str, set[str]]]:
+    """role -> table -> privileges, as PostgreSQL reports them."""
+    engine = create_async_engine(owner.url())
+    out: dict[str, dict[str, set[str]]] = {}
+    async with engine.connect() as conn:
+        rows = await conn.execute(
+            text(
+                "SELECT grantee, table_name, privilege_type"
+                " FROM information_schema.role_table_grants"
+                " WHERE table_schema = 'public'"
+                " AND grantee LIKE 'safestream\\_%'"
+            )
+        )
+        for grantee, table, privilege in rows:
+            out.setdefault(grantee, {}).setdefault(table, set()).add(privilege)
+    await engine.dispose()
+    return out
+
+
+def test_role_privileges_are_exactly_the_documented_ones(
+    owner: DatabaseSettings, app_settings: DatabaseSettings
+) -> None:
+    assert asyncio.run(actual_grants(owner)) == {
+        role_name(service): {t: set(p) for t, p in grants.tables.items()}
+        for service, grants in SERVICE_GRANTS.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("service", "statement"),
+    [
+        ("nlp_worker", "UPDATE model_results SET latency_ms = 0"),
+        ("nlp_worker", "DELETE FROM model_results"),
+        ("nlp_worker", "CREATE TABLE sneaky (id int)"),
+        ("nlp_worker", "SELECT * FROM decisions"),
+        ("cv_worker", "SELECT * FROM content_events"),
+        ("embedding_worker", "INSERT INTO decisions DEFAULT VALUES"),
+        ("decision_engine", "UPDATE decisions SET decision = 'allow'"),
+        ("decision_engine", "DELETE FROM decisions"),
+        ("decision_engine", "UPDATE policy_versions SET policy = '{}'"),
+        ("decision_engine", "TRUNCATE pending_decisions"),
+        ("decision_engine", "UPDATE content_events SET text = 'x'"),
+        ("decision_engine", "SELECT * FROM ground_truth"),
+        ("api_gateway", "INSERT INTO decisions DEFAULT VALUES"),
+        ("api_gateway", "UPDATE audit_reviews SET note = 'x'"),
+        ("api_gateway", "DELETE FROM audit_reviews"),
+        ("api_gateway", "UPDATE api_clients SET scopes = ARRAY['admin']"),
+        ("api_gateway", "UPDATE api_clients SET revoked_at = NULL, name = 'x'"),
+        ("api_gateway", "SELECT * FROM purge_expired()"),
+        ("mlops_worker", "SELECT text FROM content_events"),
+        ("mlops_worker", "DELETE FROM content_events"),
+        ("mlops_worker", "UPDATE retention_policy SET content_days = 1"),
+        ("mlops_worker", "SELECT * FROM api_clients"),
+    ],
+)
+def test_services_cannot_step_outside_their_role(
+    owner: DatabaseSettings,
+    roles: RoleSettings,
+    app_settings: DatabaseSettings,
+    service: str,
+    statement: str,
+) -> None:
+    async def scenario() -> None:
+        engine = create_engine(as_service(owner, roles, service))
+        with pytest.raises(DBAPIError, match="permission denied"):
+            async with engine.begin() as conn:
+                await conn.execute(text(statement))
+        await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_services_can_do_their_own_work(
+    owner: DatabaseSettings,
+    roles: RoleSettings,
     app_settings: DatabaseSettings,
 ) -> None:
     async def scenario() -> None:
-        engine = create_engine(app_settings)
-        event = ContentEvent.new_text("immutable", source="api")
-        await PostgresResultRepository(engine).save(
-            result_for(event),
-            source_occurred_at=event.occurred_at - timedelta(seconds=1),
+        event = ContentEvent.new_text("by role", source="api")
+        worker = create_engine(as_service(owner, roles, "nlp_worker"))
+        _, created = await PostgresResultRepository(worker).save(
+            result_for(event), source_occurred_at=event.occurred_at
         )
-        for statement in (
-            "UPDATE model_results SET latency_ms = 0",
-            "DELETE FROM model_results",
-            "CREATE TABLE sneaky (id int)",
+        assert created
+        await worker.dispose()
+
+        for service, statement in (
+            (
+                "decision_engine",
+                "UPDATE pending_decisions SET deadline_at = now()",
+            ),
+            ("decision_engine", "DELETE FROM pending_decisions WHERE false"),
+            (
+                "api_gateway",
+                "UPDATE api_clients SET revoked_at = now() WHERE false",
+            ),
+            (
+                "mlops_worker",
+                "SELECT idempotency_key, text_length FROM content_events",
+            ),
         ):
-            with pytest.raises(DBAPIError, match="permission denied"):
-                async with engine.begin() as conn:
-                    await conn.execute(text(statement))
-        await engine.dispose()
+            engine = create_engine(as_service(owner, roles, service))
+            async with engine.begin() as conn:
+                await conn.execute(text(statement))
+            await engine.dispose()
 
     asyncio.run(scenario())
 
@@ -311,9 +412,7 @@ def test_pending_rows_are_tracked_once_and_claimed_with_a_lease(
                 "text",
                 timedelta(hours=1),
             )
-            assert (
-                again.deadline_at == first.deadline_at
-            )  # tracking is a no-op
+            assert again.deadline_at == first.deadline_at  # tracking is a no-op
 
         mine = {e.idempotency_key for e in events}
         # Two replicas claim concurrently: disjoint sets covering everything.
@@ -334,42 +433,6 @@ def test_pending_rows_are_tracked_once_and_claimed_with_a_lease(
         for event in events:
             await repo.remove(event.idempotency_key)
             assert await repo.get(event.idempotency_key) is None
-        await engine.dispose()
-
-    asyncio.run(scenario())
-
-
-def test_only_pending_rows_and_client_revocation_are_mutable(
-    app_settings: DatabaseSettings,
-) -> None:
-    async def scenario() -> None:
-        engine = create_engine(app_settings)
-        async with engine.begin() as conn:
-            await conn.execute(
-                text("UPDATE pending_decisions SET deadline_at = now()")
-            )
-            await conn.execute(
-                text("DELETE FROM pending_decisions WHERE false")
-            )
-            await conn.execute(
-                text("UPDATE api_clients SET revoked_at = now() WHERE false")
-            )
-        for statement in (
-            "UPDATE decisions SET decision = 'allow'",
-            "DELETE FROM decisions",
-            "UPDATE policy_versions SET policy = '{}'",
-            "TRUNCATE pending_decisions",
-            "UPDATE content_events SET text = 'x'",
-            "DELETE FROM content_events",
-            "UPDATE audit_reviews SET note = 'x'",
-            "DELETE FROM audit_reviews",
-            "UPDATE api_clients SET scopes = ARRAY['admin']",
-            "UPDATE api_clients SET revoked_at = NULL, name = 'x'",
-            "DELETE FROM api_clients",
-        ):
-            with pytest.raises(DBAPIError, match="permission denied"):
-                async with engine.begin() as conn:
-                    await conn.execute(text(statement))
         await engine.dispose()
 
     asyncio.run(scenario())
@@ -506,9 +569,7 @@ def test_reviews_form_a_linear_history(app_settings: DatabaseSettings) -> None:
         assert sum(isinstance(r, ReviewConflict) for r in results) == 1
         # Acting on a stale state (as if nobody had escalated) also conflicts.
         with pytest.raises(ReviewConflict):
-            await repo.add(
-                review(decision, "confirm"), previous_review_id=None
-            )
+            await repo.add(review(decision, "confirm"), previous_review_id=None)
         with pytest.raises(UnknownDecision):
             await repo.add(
                 review(
@@ -555,11 +616,7 @@ def test_a_failed_publish_stores_no_review(
 def test_decision_views_join_content_reviews_and_paginate(
     app_settings: DatabaseSettings,
 ) -> None:
-    from safestream_db.audit import (
-        DecisionViews,
-        QueueFilter,
-        ReviewRepository,
-    )
+    from safestream_db.audit import DecisionViews, QueueFilter, ReviewRepository
 
     async def scenario() -> None:
         engine = create_engine(app_settings)
@@ -630,18 +687,274 @@ def test_decision_views_join_content_reviews_and_paginate(
             cursor = page.next_cursor
         ids = [v.decision.event_id for v in pending]
         assert len(ids) == len(set(ids))
-        assert set(ids) == {d.event_id for _, d in made[1:]} | {
-            orphan.event_id
-        }
+        assert set(ids) == {d.event_id for _, d in made[1:]} | {orphan.event_id}
         times = [v.decision.decided_at for v in pending]
         assert times == sorted(times)
 
-        images = await views.queue(
-            QueueFilter(content_type="image", limit=500)
-        )
+        images = await views.queue(QueueFilter(content_type="image", limit=500))
         assert orphan.event_id in {v.decision.event_id for v in images.items}
         newest = await views.queue(QueueFilter(oldest_first=False, limit=1))
         assert newest.items and newest.next_cursor is not None
+        await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+# -- Phase 5: lineage, monitoring, retention -----------------------------------------
+
+
+def test_a_model_version_means_one_specification(
+    app_settings: DatabaseSettings,
+) -> None:
+    from safestream_db.mlops import ModelConflict, register_model
+
+    async def scenario() -> None:
+        engine = create_engine(app_settings)
+        spec = {"uri": "file:///m", "task": "multi_label"}
+
+        async def register(sha256: str) -> bool:
+            return await register_model(
+                engine,
+                worker="nlp",
+                name="lineage",
+                version="1",
+                spec_sha256=sha256,
+                spec=spec,
+            )
+
+        assert await register("a" * 64)
+        assert not await register("a" * 64)  # a restart
+        with pytest.raises(ModelConflict, match="new `version`"):
+            await register("b" * 64)
+        await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_monitor_reads_samples_labels_and_keeps_the_first_baseline(
+    owner: DatabaseSettings,
+    roles: RoleSettings,
+    app_settings: DatabaseSettings,
+) -> None:
+    from safestream_common.schemas import GroundTruth
+    from safestream_db.content import ContentRepository
+    from safestream_db.mlops import (
+        GroundTruthRepository,
+        MonitorRepository,
+        ServedModel,
+    )
+
+    async def scenario() -> None:
+        write = create_engine(app_settings)
+        # Everything the monitor does, it does with its own role.
+        engine = create_engine(as_service(owner, roles, "mlops_worker"))
+        monitor = MonitorRepository(engine)
+        truth = GroundTruthRepository(engine)
+        model = ServedModel("nlp", "toxic-bert", "monitored")
+        start = utcnow()
+        for i in range(5):
+            event = ContentEvent.new_text("x" * (i + 1), source="jigsaw")
+            await ContentRepository(write).save(event)
+            await PostgresResultRepository(write).save(
+                result_for(
+                    event,
+                    model=ModelRef(name=model.name, version=model.version),
+                    scores={"toxic": i / 10},
+                    produced_at=start + timedelta(seconds=i),
+                ),
+                source_occurred_at=event.occurred_at,
+            )
+            label = GroundTruth(
+                event_id=uuid.uuid4(),
+                content_id=event.content_id,
+                source="jigsaw",
+                taxonomy="jigsaw",
+                labels={"toxic": 1 if i > 2 else 0},
+                occurred_at=utcnow(),
+            )
+            assert await truth.save(label)
+            assert not await truth.save(label)  # redelivered
+
+        long_ago = start - timedelta(days=1)
+        assert model in await monitor.served_since(long_ago)
+        first = await monitor.samples(
+            model, after=long_ago, limit=3, newest=False
+        )
+        assert first.features["score:toxic"] == [0.0, 0.1, 0.2]
+        assert first.features["text_length"] == [1, 2, 3]
+        assert first.last_at == start + timedelta(seconds=2)
+        await monitor.save_baselines(model, first)
+
+        assert first.last_at is not None
+        rest = await monitor.samples(
+            model, after=first.last_at, limit=10, newest=True
+        )
+        assert sorted(rest.features["score:toxic"]) == [0.3, 0.4]
+        await monitor.save_baselines(model, rest)  # too late: frozen
+        kept = await monitor.baselines(model)
+        assert kept["score:toxic"].samples == [0.0, 0.1, 0.2]
+
+        labelled = await monitor.labelled_scores(
+            model, since=long_ago, limit=10
+        )
+        assert sum(labels["toxic"] for _, labels in labelled) == 2
+        assert len(labelled) == 5
+        await engine.dispose()
+        await write.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_retention_deletes_content_and_forgets_reviewers(
+    owner: DatabaseSettings,
+    roles: RoleSettings,
+    app_settings: DatabaseSettings,
+) -> None:
+    from safestream_common.schemas import AuditEvent, Reviewer
+    from safestream_db.audit import DecisionViews, QueueFilter, ReviewRepository
+    from safestream_db.content import ContentRepository
+    from safestream_db.decisions import DecisionRepository, PolicyRepository
+    from safestream_db.mlops import MonitorRepository
+
+    async def scenario() -> None:
+        engine = create_engine(app_settings)
+        await PolicyRepository(engine).register("retention", "c" * 64, {})
+        decisions = DecisionRepository(engine)
+        content = ContentRepository(engine)
+        reviews = ReviewRepository(engine)
+
+        async def item(age_days: int) -> tuple[ContentEvent, Any]:
+            event = ContentEvent.new_text(f"{age_days} days", source="api")
+            await content.save(event)
+            decision = make_decision(
+                event, "retention", decision="review_required"
+            )
+            await decisions.save(decision)
+            await reviews.add(
+                AuditEvent(
+                    event_id=uuid.uuid4(),
+                    content_id=event.content_id,
+                    decision_event_id=decision.event_id,
+                    action="overturn",
+                    final_decision="block",
+                    reviewer=Reviewer(id="fran", role="supervisor"),
+                    note="names a person",
+                    occurred_at=utcnow(),
+                ),
+                previous_review_id=None,
+            )
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE content_events SET stored_at = now()"
+                        " - make_interval(days => :d) WHERE event_id = :id"
+                    ),
+                    {"d": age_days, "id": event.event_id},
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE decisions SET created_at = now()"
+                        " - make_interval(days => :d) WHERE event_id = :id"
+                    ),
+                    {"d": age_days, "id": decision.event_id},
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE audit_reviews SET created_at = now()"
+                        " - make_interval(days => :d)"
+                        " WHERE decision_event_id = :id"
+                    ),
+                    {"d": age_days, "id": decision.event_id},
+                )
+            return event, decision
+
+        fresh, fresh_decision = await item(29)
+        old, old_decision = await item(31)
+        _, ancient_decision = await item(185)
+
+        monitor = create_engine(as_service(owner, roles, "mlops_worker"))
+        purge = MonitorRepository(monitor).purge_expired
+        assert await purge() == (2, 1)
+        assert await purge() == (0, 0)  # nothing left to do
+        await monitor.dispose()
+
+        assert await content.get(fresh.idempotency_key) is not None
+        assert await content.get(old.idempotency_key) is None
+
+        [kept] = await reviews.history(old_decision.event_id)
+        assert kept.event.reviewer.id == "fran"
+        assert kept.event.note == "names a person"
+        [anonymous] = await reviews.history(ancient_decision.event_id)
+        assert anonymous.event.reviewer.id == "anonymised"
+        assert anonymous.event.note is None
+        assert anonymous.event.action == "overturn"
+
+        views = DecisionViews(engine)
+        view = await views.by_event_id(ancient_decision.event_id)
+        assert view is not None  # the outcome outlives the reviewer's name
+        assert view.effective_decision == "block" and view.text is None
+        queue = await views.queue(
+            QueueFilter(states=("overturned",), limit=100)
+        )
+        listed = {v.decision.event_id for v in queue.items}
+        assert fresh_decision.event_id in listed
+        assert old_decision.event_id not in listed
+
+        async with engine.connect() as conn:
+            runs = (
+                await conn.execute(
+                    text(
+                        "SELECT content_days, review_days, content_deleted"
+                        " FROM retention_runs ORDER BY id"
+                    )
+                )
+            ).all()
+        assert [tuple(r) for r in runs] == [(30, 184, 2), (30, 184, 0)]
+        await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_overturn_rate_ignores_items_the_machine_left_open(
+    app_settings: DatabaseSettings,
+) -> None:
+    from safestream_common.schemas import AuditEvent, Reviewer
+    from safestream_db.audit import ReviewRepository
+    from safestream_db.decisions import DecisionRepository, PolicyRepository
+    from safestream_db.metrics import summary
+
+    async def scenario() -> None:
+        engine = create_engine(app_settings)
+        async with engine.begin() as conn:
+            await conn.execute(text("TRUNCATE audit_reviews"))
+        await PolicyRepository(engine).register("overturns", "d" * 64, {})
+        # machine verdict -> what the reviewer did
+        for machine, action, final in (
+            ("block", "confirm", None),
+            ("allow", "confirm", None),
+            ("block", "confirm", None),
+            ("block", "overturn", "allow"),
+            ("review_required", "overturn", "block"),
+            ("review_required", "overturn", "allow"),
+        ):
+            event = ContentEvent.new_text("x", source="api")
+            decision = make_decision(event, "overturns", decision=machine)
+            await DecisionRepository(engine).save(decision)
+            await ReviewRepository(engine).add(
+                AuditEvent(
+                    event_id=uuid.uuid4(),
+                    content_id=event.content_id,
+                    decision_event_id=decision.event_id,
+                    action=action,  # type: ignore[arg-type]
+                    final_decision=final,  # type: ignore[arg-type]
+                    reviewer=Reviewer(id="r", role="supervisor"),
+                    occurred_at=utcnow(),
+                ),
+                previous_review_id=None,
+            )
+        reviews = (await summary(engine, window_minutes=5))["reviews"]
+        assert reviews["by_action"] == {"confirm": 3, "overturn": 3}
+        assert reviews["overturn_rate"] == 0.25
         await engine.dispose()
 
     asyncio.run(scenario())

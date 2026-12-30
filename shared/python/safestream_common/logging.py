@@ -52,6 +52,33 @@ def _service_adder(service_name: str) -> Processor:
     return add_service
 
 
+def _shared_processors(service_name: str) -> list[Processor]:
+    return [
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
+        _service_adder(service_name),
+        add_trace_context,
+    ]
+
+
+def json_formatter(service_name: str) -> logging.Formatter:
+    """Renders structlog and stdlib records alike as one JSON line."""
+    return structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=[
+            *_shared_processors(service_name),
+            structlog.stdlib.ExtraAdder(),
+            drop_terminal_extras,
+        ],
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.format_exc_info,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+
+
 def configure_logging(
     service_name: str, level: str = "INFO", *, stream: TextIO | None = None
 ) -> None:
@@ -64,18 +91,9 @@ def configure_logging(
     if numeric_level is None:
         raise ValueError(f"unknown log level: {level!r}")
 
-    shared: list[Processor] = [
-        structlog.contextvars.merge_contextvars,
-        structlog.stdlib.add_log_level,
-        structlog.stdlib.add_logger_name,
-        structlog.processors.TimeStamper(fmt="iso", utc=True),
-        _service_adder(service_name),
-        add_trace_context,
-    ]
-
     structlog.configure(
         processors=[
-            *shared,
+            *_shared_processors(service_name),
             structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
         ],
         logger_factory=structlog.stdlib.LoggerFactory(),
@@ -83,22 +101,10 @@ def configure_logging(
         cache_logger_on_first_use=False,
     )
 
-    formatter = structlog.stdlib.ProcessorFormatter(
-        foreign_pre_chain=[
-            *shared,
-            structlog.stdlib.ExtraAdder(),
-            drop_terminal_extras,
-        ],
-        processors=[
-            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            structlog.processors.format_exc_info,
-            structlog.processors.JSONRenderer(),
-        ],
-    )
     handler = logging.StreamHandler(
         stream if stream is not None else sys.stdout
     )
-    handler.setFormatter(formatter)
+    handler.setFormatter(json_formatter(service_name))
 
     root = logging.getLogger()
     root.handlers = [handler]

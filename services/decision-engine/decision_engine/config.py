@@ -35,6 +35,8 @@ class EngineSettings(BaseSettings):
     lease_s: float = Field(default=30.0, gt=0)
     # Announce verdicts on Redis for live views (needs REDIS_*)
     fanout_enabled: bool = True
+    # Mask e-mails, phones, cards, IBANs and IPs in the stored text (ADR-0022).
+    redact_pii: bool = True
 
 
 @dataclass(frozen=True, slots=True)

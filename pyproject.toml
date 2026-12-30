@@ -26,6 +26,7 @@ members = [
   "services/decision-engine",
   "services/embedding-worker",
   "services/api-gateway",
+  "services/mlops-worker",
 ]
 
 [dependency-groups]
@@ -35,7 +36,7 @@ dev = [
   "ruff>=0.7.0",
   "mypy>=1.13.0",
   "httpx>=0.27.0",
-  "fakeredis>=2.40,<3",     # in-process Redis for rate-limit and fan-out tests
+  "fakeredis>=2.40,<3",   # in-process Redis for rate-limit and fan-out tests
 ]
 
 [tool.pytest.ini_options]
@@ -50,23 +51,20 @@ testpaths = [
   "services/decision-engine/tests",
   "services/embedding-worker/tests",
   "services/api-gateway/tests",
+  "services/mlops-worker/tests",
   "tests/integration",
 ]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
-markers = ["integration: needs the Docker Compose `core` profile running"]
+markers = [
+  "integration: needs the Docker Compose `core` profile running",
+]
 
 [tool.ruff]
-line-length = 79
+line-length = 80
 target-version = "py312"
-extend-exclude = [
-  ".venv",
-  "**/__pycache__",
-  "**/.pytest_cache",
-  "ui/node_modules",
-  "ui/dist",
-]
+extend-exclude = [".venv", "**/__pycache__", "**/.pytest_cache", "ui/node_modules", "ui/dist"]
 
 [tool.ruff.lint]
 select = [
@@ -78,8 +76,8 @@ select = [
   "SIM", # flake8-simplify
 ]
 ignore = [
-  "E501", # long lines are left to the formatter
-  "B008", # FastAPI's Depends() default uses function calls intentionally
+  "E501",   # long lines are left to the formatter
+  "B008",   # FastAPI's Depends() default uses function calls intentionally
 ]
 
 [tool.ruff.lint.isort]
@@ -94,6 +92,7 @@ known-first-party = [
   "decision_engine",
   "embedding_worker",
   "api_gateway",
+  "mlops_worker",
 ]
 
 [tool.ruff.format]
@@ -116,6 +115,7 @@ packages = [
   "decision_engine",
   "embedding_worker",
   "api_gateway",
+  "mlops_worker",
 ]
 mypy_path = [
   "shared/python",
@@ -128,6 +128,7 @@ mypy_path = [
   "services/decision-engine",
   "services/embedding-worker",
   "services/api-gateway",
+  "services/mlops-worker",
 ]
 
 # transformers' bundled type hints are partial (lazily exported classes and
@@ -136,3 +137,4 @@ mypy_path = [
 module = ["transformers", "transformers.*"]
 follow_imports = "skip"
 follow_untyped_imports = true
+

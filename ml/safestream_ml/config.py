@@ -6,9 +6,11 @@ Workers never hard-code a model (rule 1); they read the file named by
 reproducible and the recorded `model.version` means something.
 """
 
+import hashlib
+import json
 import re
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -16,7 +18,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 Task = Literal["multi_label", "single_label", "embedding"]
 WorkerName = Literal["nlp", "cv", "embedding"]
 
-_URI = re.compile(r"^(hf://[A-Za-z0-9][\w.-]*/[\w.-]+|file:///.+)$")
+_URI = re.compile(
+    r"^(hf://[A-Za-z0-9][\w.-]*/[\w.-]+|file:///.+"
+    r"|models:/[\w.-]+/[1-9]\d*)$"
+)
 _CATEGORY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
@@ -29,10 +34,13 @@ class ModelSpec(BaseModel):
         description="Registry name recorded in results",
     )
     uri: str = Field(
-        description="hf://<org>/<repo> or file:///<absolute path>"
+        description="hf://<org>/<repo>, models:/<name>/<version> (MLflow) "
+        "or file:///<absolute path>"
     )
     revision: str | None = Field(
-        default=None, description="Hub commit SHA; required for hf:// URIs"
+        default=None,
+        description="What pins the weights: the Hub commit SHA for hf://, "
+        "the SHA-256 of the files for models:/",
     )
     version: str | None = Field(
         default=None,
@@ -61,7 +69,15 @@ class ModelSpec(BaseModel):
     def _check(self) -> Self:
         if not _URI.match(self.uri):
             raise ValueError(
-                f"uri must be hf://org/repo or file:///path, got {self.uri!r}"
+                "uri must be hf://org/repo, models:/name/version or "
+                f"file:///path, got {self.uri!r}"
+            )
+        if self.uri.startswith("models:/") and not (
+            self.revision and re.fullmatch(r"[0-9a-f]{64}", self.revision)
+        ):
+            raise ValueError(
+                f"{self.name}: models:/ entries must pin the SHA-256 that "
+                "`make model-promote` prints as `revision`"
             )
         if self.uri.startswith("hf://") and not (
             self.revision and re.fullmatch(r"[0-9a-f]{7,40}", self.revision)
@@ -91,6 +107,16 @@ class ModelSpec(BaseModel):
         if self.revision:
             return self.revision[:12]
         return "local"
+
+    def identity(self) -> tuple[str, dict[str, Any]]:
+        """Everything that shapes this model's output, and its SHA-256.
+
+        Recorded with the version, so a version name always means one exact
+        model and configuration.
+        """
+        document = self.model_dump(mode="json")
+        canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest(), document
 
 
 class ModelsConfig(BaseModel):

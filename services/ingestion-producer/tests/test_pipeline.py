@@ -176,8 +176,7 @@ async def test_upload_failure_skips_the_event(
     assert kafka.sent == []
     assert stats.failed["image"] == 1
     assert (
-        stats.last_error is not None
-        and "minio unavailable" in stats.last_error
+        stats.last_error is not None and "minio unavailable" in stats.last_error
     )
 
 
@@ -301,9 +300,7 @@ async def test_image_ratio_controls_the_mix(
     assert 0.18 < share < 0.32
 
 
-def test_ratio_zero_disables_images(
-    kafka: FakeKafka, media: FakeMedia
-) -> None:
+def test_ratio_zero_disables_images(kafka: FakeKafka, media: FakeMedia) -> None:
     p = pipeline(
         kafka, media, text=[TEXT], images=[IMAGE], image_ratio=0.0, loop=True
     )

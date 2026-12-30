@@ -16,12 +16,14 @@ without a broker. The consumer side lives in `safestream_common.consumer`.
 
 from __future__ import annotations
 
+import ssl
 from typing import Any, Protocol, Self
 
 from aiokafka import AIOKafkaProducer
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind, Tracer
 
+from safestream_common import metrics
 from safestream_common.config import KafkaSettings
 from safestream_common.schemas import Contract, validate_document
 from safestream_common.tracing import KafkaHeaders, inject_kafka_headers
@@ -139,18 +141,25 @@ class ContractProducer:
             await self._backend.send_and_wait(
                 topic, value=payload, key=key, headers=headers
             )
+        metrics.published(topic)
 
 
-def sasl_options(settings: KafkaSettings) -> dict[str, Any]:
+def security_options(settings: KafkaSettings) -> dict[str, Any]:
     """aiokafka keyword arguments for SASL, empty for other protocols."""
-    if not settings.security_protocol.startswith("SASL_"):
-        return {}
-    assert settings.sasl_password is not None  # enforced by KafkaSettings
-    return {
-        "sasl_mechanism": settings.sasl_mechanism,
-        "sasl_plain_username": settings.sasl_username,
-        "sasl_plain_password": settings.sasl_password.get_secret_value(),
-    }
+    options: dict[str, Any] = {"security_protocol": settings.security_protocol}
+    if settings.security_protocol.startswith("SASL_"):
+        assert settings.sasl_password is not None  # enforced by KafkaSettings
+        options |= {
+            "sasl_mechanism": settings.sasl_mechanism,
+            "sasl_plain_username": settings.sasl_username,
+            "sasl_plain_password": settings.sasl_password.get_secret_value(),
+        }
+    if settings.security_protocol.endswith("SSL"):
+        # aiokafka refuses TLS without an explicit context.
+        options["ssl_context"] = ssl.create_default_context(
+            cafile=str(settings.ssl_cafile) if settings.ssl_cafile else None
+        )
+    return options
 
 
 def create_kafka_producer(settings: KafkaSettings) -> AIOKafkaProducer:
@@ -158,10 +167,9 @@ def create_kafka_producer(settings: KafkaSettings) -> AIOKafkaProducer:
     return AIOKafkaProducer(
         bootstrap_servers=settings.bootstrap_servers,
         client_id=settings.client_id,
-        security_protocol=settings.security_protocol,
         request_timeout_ms=settings.request_timeout_ms,
         acks="all",
         enable_idempotence=True,
         linger_ms=5,
-        **sasl_options(settings),
+        **security_options(settings),
     )

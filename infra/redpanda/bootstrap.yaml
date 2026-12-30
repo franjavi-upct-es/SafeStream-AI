@@ -1,0 +1,13 @@
+# infra/redpanda/bootstrap.yaml
+# Cluster settings Redpanda applies the first time it starts on an empty
+# volume (mounted as /etc/redpanda/.bootstrap.yaml), so the broker is never
+# reachable without authentication, not even before `redpanda-init` runs.
+# The superuser's password comes from RP_BOOTSTRAP_USER; only its name is here.
+
+superusers: ["safestream-admin"]
+# SASL/SCRAM on every Kafka listener; what each user may do is in
+# infra/scripts/init-acls.sh.
+enable_sasl: true
+# The Admin API can create users and change ACLs, so it needs a login too.
+admin_api_require_auth: true
+auto_create_topics_enabled: false

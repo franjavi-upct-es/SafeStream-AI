@@ -1,14 +1,18 @@
 // ui/src/views/MLOpsView.tsx
-// The MLOps view skeleton: what the pipeline decided, how humans disagreed,
-// how fast it was and which models and policies produced it. Phase 5 adds
-// drift, confusion matrices and the MLflow registry.
+// The MLOps view: what the pipeline decided, how humans disagreed, how fast it
+// was, whether the models are still right, and where they came from.
 
 import { useEffect, useState } from 'react';
 
 import { ApiError, type Api } from '../api/client';
-import type { MetricsSummary, Verdict } from '../api/types';
+import type {
+  MetricsSummary,
+  ModelHealth as Health,
+  Verdict,
+} from '../api/types';
+import { ModelHealth } from '../components/ModelHealth';
 import { VerdictTag } from '../components/VerdictTag';
-import { percent } from '../lib/format';
+import { age, percent } from '../lib/format';
 import { reasonLabel } from '../lib/severity';
 
 const WINDOWS = [
@@ -29,6 +33,8 @@ export function MLOpsView({
   const [window, setWindow] = useState(60);
   const [data, setData] = useState<MetricsSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [health, setHealth] = useState<Health | null>(null);
+  const [healthError, setHealthError] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -55,6 +61,27 @@ export function MLOpsView({
       clearInterval(timer);
     };
   }, [api, window, refreshMs]);
+
+  // Models are checked every few minutes at most, whatever window is shown.
+  useEffect(() => {
+    let cancelled = false;
+    const fetchOnce = () =>
+      api
+        .modelHealth()
+        .then((h) => {
+          if (!cancelled) {
+            setHealth(h);
+            setHealthError(false);
+          }
+        })
+        .catch(() => !cancelled && setHealthError(true));
+    void fetchOnce();
+    const timer = setInterval(fetchOnce, refreshMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [api, refreshMs]);
 
   return (
     <div className="min-h-0 flex-1 space-y-8 overflow-y-auto p-6">
@@ -114,7 +141,7 @@ export function MLOpsView({
                 {percent(data.reviews.overturn_rate, 1)}
               </p>
               <p className="text-sm text-muted">
-                Share of closed reviews that changed the verdict
+                Share of reviewed blocks and allows that were reversed
               </p>
             </div>
           </section>
@@ -153,10 +180,20 @@ export function MLOpsView({
               </tbody>
             </table>
             <p className="mt-2 text-sm text-muted">
-              {Object.entries(data.decisions.by_reason).map(
-                ([reason, n]) => `${reasonLabel(reason)}: ${n}`,
-              )}
+              {Object.entries(data.decisions.by_reason)
+                .map(([reason, n]) => `${reasonLabel(reason)}: ${n}`)
+                .join('. ')}
             </p>
+          </section>
+
+          <section aria-label="Model health">
+            <h3 className="mb-3 font-bold">Model health</h3>
+            {healthError && (
+              <p role="alert" className="text-review">
+                Model reports are unavailable.
+              </p>
+            )}
+            {health && <ModelHealth health={health} />}
           </section>
 
           <section
@@ -196,6 +233,37 @@ export function MLOpsView({
               </ul>
             </div>
           </section>
+
+          {health && health.models.length > 0 && (
+            <section aria-label="Model lineage">
+              <h3 className="mb-2 font-bold">Where each model came from</h3>
+              <table className="w-full max-w-4xl text-left">
+                <thead className="text-sm text-muted">
+                  <tr>
+                    <th className="py-1 font-normal">Model</th>
+                    <th className="font-normal">Version</th>
+                    <th className="font-normal">Source</th>
+                    <th className="font-normal">First served</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {health.models.map((m) => (
+                    <tr
+                      key={`${m.worker}-${m.name}-${m.version}`}
+                      className="border-t border-line"
+                    >
+                      <td className="py-1.5">
+                        {m.worker}: {m.name}
+                      </td>
+                      <td>{m.version}</td>
+                      <td className="break-all text-muted">{m.uri}</td>
+                      <td>{age(m.first_served_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          )}
         </>
       )}
     </div>

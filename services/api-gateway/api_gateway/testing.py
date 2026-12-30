@@ -67,12 +67,7 @@ class InMemoryAudit:
         media_ref: str | None = None,
     ) -> None:
         self.items[decision.event_id] = _Item(
-            decision,
-            content_type,
-            source,
-            text,
-            media_ref,
-            decision.decided_at,
+            decision, content_type, source, text, media_ref, decision.decided_at
         )
 
     def _view(self, item: _Item) -> DecisionView:
@@ -105,9 +100,7 @@ class InMemoryAudit:
             effective_decision=effective or item.decision.decision,
         )
 
-    async def latest_for_content(
-        self, content_id: UUID
-    ) -> DecisionView | None:
+    async def latest_for_content(self, content_id: UUID) -> DecisionView | None:
         matching = [
             i
             for i in self.items.values()
@@ -133,8 +126,7 @@ class InMemoryAudit:
             if (not spec.decisions or v.decision.decision in spec.decisions)
             and (not spec.states or v.review_state in spec.states)
             and (
-                spec.content_type is None
-                or v.content_type == spec.content_type
+                spec.content_type is None or v.content_type == spec.content_type
             )
         ]
 
@@ -265,7 +257,7 @@ class InMemoryMedia:
         return Media(data=data, content_type=content_type)
 
 
-# -- a complete in-memory gateway ---------------------------------------------
+# -- a complete in-memory gateway ---------------------------------------------------
 
 
 def make_settings(**gateway: Any) -> Any:
@@ -291,7 +283,9 @@ def make_settings(**gateway: Any) -> Any:
     return AppSettings(
         service=ServiceSettings(service_name="api-gateway"),
         gateway=GatewaySettings(
-            http_port=8000, allowed_origins=("http://ui.test",), **gateway
+            http_port=8000,
+            allowed_origins=("http://ui.test",),
+            **gateway,
         ),
         embedding=EmbeddingServiceSettings(
             url="http://embedding-worker:8080", token=SecretStr("e" * 32)
@@ -311,8 +305,7 @@ def make_settings(**gateway: Any) -> Any:
         ),
         redis=RedisSettings(host="unused", port=6379, password=SecretStr("x")),
         kafka=KafkaSettings(
-            bootstrap_servers="unused:9092",
-            client_id="api-gateway",
+            bootstrap_servers="unused:9092", client_id="api-gateway"
         ),
         storage=ObjectStorageSettings(
             region="us-east-1",
@@ -324,7 +317,7 @@ def make_settings(**gateway: Any) -> Any:
 
 
 class Harness:
-    """Every gateway dependency, in memory: `app()` builds the FastAPI app."""
+    """Every gateway dependency, in memory; `app()` builds the FastAPI app."""
 
     def __init__(self, **gateway: Any) -> None:
         import fakeredis
@@ -391,6 +384,9 @@ class Harness:
             self.metrics_calls.append(window)
             return {"window_minutes": window, "decisions": {"total": 0}}
 
+        async def models(window: int) -> dict[str, Any]:
+            return {"reports": [], "models": [], "window": window}
+
         async def database_ping() -> bool:
             return self.database_up
 
@@ -410,6 +406,7 @@ class Harness:
             explainer=self.explainer,
             media=self.media,
             metrics=metrics,
+            models=models,
             database_ping=database_ping,
         )
 

@@ -56,9 +56,7 @@ class Principal:
 
 
 class ClientLookup(Protocol):
-    async def find_by_hash(
-        self, key_sha256: str
-    ) -> ApiClientRecord | None: ...
+    async def find_by_hash(self, key_sha256: str) -> ApiClientRecord | None: ...
 
 
 def hash_key(key: str) -> str:

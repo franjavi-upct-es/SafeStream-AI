@@ -1,0 +1,12 @@
+# infra/observability/grafana/provisioning/dashboards/dashboards.yaml
+apiVersion: 1
+
+providers:
+  - name: SafeStream
+    folder: SafeStream
+    type: file
+    # The JSON files are the source of truth: edit them, not the copy in
+    # Grafana.
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

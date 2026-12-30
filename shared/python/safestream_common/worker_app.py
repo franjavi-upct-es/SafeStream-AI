@@ -50,6 +50,7 @@ from safestream_common.consumer import (
     create_kafka_consumer,
 )
 from safestream_common.health import ReadinessCheck, build_health_router
+from safestream_common.http import NATIVE_TELEMETRY_OFF, TelemetryMiddleware
 from safestream_common.inference import (
     InferenceHandler,
     Predict,
@@ -60,7 +61,7 @@ from safestream_common.kafka import (
     ProducerBackend,
     create_kafka_producer,
 )
-from safestream_common.logging import configure_logging, get_logger
+from safestream_common.logging import get_logger
 from safestream_common.retry import RetryPolicy, retry_async
 from safestream_common.schemas import (
     ContentEvent,
@@ -68,7 +69,7 @@ from safestream_common.schemas import (
     ModelRef,
     Worker,
 )
-from safestream_common.tracing import configure_tracing
+from safestream_common.telemetry import configure_telemetry
 
 _log = get_logger(__name__)
 
@@ -156,9 +157,12 @@ def create_worker_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        configure_logging(service.service_name, service.log_level)
-        provider = tracer_provider or configure_tracing(service)
-        runtime = await setup(provider.get_tracer(service.service_name))
+        telemetry = configure_telemetry(
+            service, tracer_provider=tracer_provider
+        )
+        runtime = await setup(
+            telemetry.tracer_provider.get_tracer(service.service_name)
+        )
         app.state.runtime = runtime
 
         async def consumer_ready() -> bool:
@@ -221,8 +225,8 @@ def create_worker_app(
                 pass  # already logged by on_done
             checks.clear()
             await runtime.close()
-            provider.shutdown()
             _log.info("worker_stopped", **runtime.consumer.stats.as_dict())
+            telemetry.shutdown()
 
     app = FastAPI(
         title=f"SafeStream {service.service_name}",
@@ -230,7 +234,9 @@ def create_worker_app(
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
+        telemetry=NATIVE_TELEMETRY_OFF,
     )
+    app.add_middleware(TelemetryMiddleware, tracer_name=service.service_name)
     app.include_router(build_health_router(checks))
 
     @app.get("/status", tags=["status"])
@@ -270,6 +276,7 @@ async def inference_runtime(
     producer_backend: ProducerBackend | None = None,
     consumer_backend: ConsumerBackend | None = None,
     extra_consumers: ExtraConsumers | None = None,
+    register: Callable[[], Awaitable[Any]] | None = None,
 ) -> WorkerRuntime:
     """Wire an inference worker: content.raw -> model -> results topic.
 
@@ -279,6 +286,9 @@ async def inference_runtime(
     `extra_consumers(producer)` may start more consumers (e.g. the
     embedding worker following `content.decisions`); they share that
     producer for their DLQ and are stopped on close.
+    `register()` records which model is about to be served (ADR-0021). It runs
+    before anything is consumed, and its failure stops the worker: a result
+    whose model cannot be traced is worse than a late one.
     """
     producer = ContractProducer(
         producer_backend or create_kafka_producer(kafka), tracer=tracer
@@ -320,7 +330,10 @@ async def inference_runtime(
 
     async def prepare() -> None:
         _log.info("model_loading", model=model.name, version=model.version)
-        loaded["predict"] = await load()
+        predictor = await load()
+        if register is not None:
+            await register()
+        loaded["predict"] = predictor
         _log.info("model_loaded", model=model.name, version=model.version)
 
     async def model_ready() -> bool:

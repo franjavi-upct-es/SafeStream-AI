@@ -44,9 +44,7 @@ class Bands(BaseModel):
     @model_validator(mode="after")
     def _ordered(self) -> Self:
         if self.review > self.block:
-            raise ValueError(
-                "review threshold must not exceed block threshold"
-            )
+            raise ValueError("review threshold must not exceed block threshold")
         return self
 
     def band(self, score: float) -> DecisionValue:

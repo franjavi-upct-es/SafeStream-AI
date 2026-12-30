@@ -8,11 +8,11 @@ version = "0.1.0"
 description = "SafeStream AI embedding worker"
 requires-python = ">=3.12"
 dependencies = [
-  "safestream-common",    # consumer, producer, worker shell, contracts
-  "safestream-db",        # model_results persistence, decision lookup
-  "safestream-ml",        # SentenceTransformers wrapper and models.yaml
-  "safestream-vectors",   # the Qdrant collection (only writer)
-  "uvicorn>=0.32,<1",     # ASGI server for probes and /v1/embed
+  "safestream-common",                 # consumer, producer, worker shell, contracts
+  "safestream-db",                     # model_results persistence, decision lookup
+  "safestream-ml[inference,registry]", # SentenceTransformers wrapper and models.yaml
+  "safestream-vectors",                # the Qdrant collection (only writer)
+  "uvicorn>=0.32,<1",                  # ASGI server for probes and /v1/embed
 ]
 
 [project.scripts]

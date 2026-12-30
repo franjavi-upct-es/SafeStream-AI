@@ -138,10 +138,7 @@ def test_worker_scores_text_skips_images_and_dead_letters_garbage(
     with TestClient(app) as client:
         wait_until(
             lambda: (
-                client.get("/status")
-                .json()
-                .get("consumer", {})
-                .get("received")
+                client.get("/status").json().get("consumer", {}).get("received")
                 == 3
             )
         )
@@ -178,9 +175,7 @@ def test_database_outage_makes_the_worker_unready(models_yaml: Path) -> None:
         tracer_provider=TracerProvider(),
     )
     with TestClient(app) as client:
-        wait_until(
-            lambda: client.get("/status").json()["phase"] == "consuming"
-        )
+        wait_until(lambda: client.get("/status").json()["phase"] == "consuming")
         response = client.get("/readyz")
     assert response.status_code == 503
     assert response.json()["checks"]["database"] == "failed"
@@ -215,9 +210,7 @@ def test_explain_highlights_words_behind_a_token(models_yaml: Path) -> None:
     auth = {"Authorization": f"Bearer {TOKEN}"}
     text = "you are an idiot"
     with TestClient(app) as client:
-        wait_until(
-            lambda: client.get("/status").json()["phase"] == "consuming"
-        )
+        wait_until(lambda: client.get("/status").json()["phase"] == "consuming")
         missing = client.post("/v1/explain", json={"text": text})
         ok = client.post("/v1/explain", json={"text": text}, headers=auth)
         chosen = client.post(

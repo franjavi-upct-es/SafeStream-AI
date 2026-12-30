@@ -127,8 +127,6 @@ def test_each_worker_entry_needs_a_task_it_can_serve(
     tmp_path: Path, worker: str, task: str
 ) -> None:
     path = tmp_path / "models.yaml"
-    path.write_text(
-        f"{worker}:\n  name: x\n  uri: file:///m\n  task: {task}\n"
-    )
+    path.write_text(f"{worker}:\n  name: x\n  uri: file:///m\n  task: {task}\n")
     with pytest.raises(ValidationError, match="cannot serve"):
         load_models_config(path)

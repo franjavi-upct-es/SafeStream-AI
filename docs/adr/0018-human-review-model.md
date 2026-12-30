@@ -1,7 +1,7 @@
 # ADR-0018: Append-only human reviews with linear history
 
-- **Status:** Proposed
-- **Date:** 2026-12-21
+- **Status:** Accepted (2026-12-26)
+- **Date:** 2026-11-22
 - **Related:** ADR-0014, ADR-0015, ADR-0016, ADR-0017; ARCHITECTURE.md §5, §7,
   §8; `safestream_db.audit`, `safestream_db.content`, `api_gateway.reviews`,
   `shared/schemas/audit_event.schema.json`

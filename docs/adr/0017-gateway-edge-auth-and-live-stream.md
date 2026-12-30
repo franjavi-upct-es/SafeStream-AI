@@ -1,7 +1,7 @@
 # ADR-0017: One public edge: API keys in PostgreSQL, Redis limits, live stream in the gateway
 
-- **Status:** Proposed
-- **Date:** 2026-12-21
+- **Status:** Accepted (2026-12-26)
+- **Date:** 2026-11-22
 - **Related:** ADR-0005, ADR-0016, ADR-0018; ARCHITECTURE.md §4, §8, §10;
   `services/api-gateway`, `safestream_db.clients`, `safestream_common.fanout`
 

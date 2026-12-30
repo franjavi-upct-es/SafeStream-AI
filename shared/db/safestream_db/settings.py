@@ -1,14 +1,13 @@
 # shared/db/safestream_db/settings.py
 """PostgreSQL settings. Every value comes from the environment (rule 1)."""
 
-import re
-from typing import Self
+from typing import Annotated
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
-_ROLE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+RolePassword = Annotated[SecretStr, Field(min_length=12)]
 
 _CONFIG = SettingsConfigDict(
     env_prefix="POSTGRES_",
@@ -20,7 +19,7 @@ _CONFIG = SettingsConfigDict(
 
 
 class DatabaseSettings(BaseSettings):
-    """How a service connects. Services use the application role."""
+    """How a service connects: with its own role (safestream_db.roles)."""
 
     model_config = _CONFIG
 
@@ -44,19 +43,39 @@ class DatabaseSettings(BaseSettings):
         )
 
 
-class AppRoleSettings(BaseSettings):
-    """The least-privilege role `safestream-db migrate` maintains."""
+class RoleSettings(BaseSettings):
+    """Passwords of the per-service roles (`POSTGRES_ROLE_PASSWORD_<SERVICE>`).
 
-    model_config = _CONFIG
+    `mlflow` is optional: with it, `migrate` also creates the `mlflow` role
+    and a database it owns, for the model registry.
+    """
 
-    app_user: str
-    app_password: SecretStr = Field(min_length=12)
+    model_config = SettingsConfigDict(
+        **{**_CONFIG, "env_prefix": "POSTGRES_ROLE_PASSWORD_"}
+    )
 
-    @model_validator(mode="after")
-    def _valid_role_name(self) -> Self:
-        if not _ROLE.fullmatch(self.app_user):
-            raise ValueError(
-                "POSTGRES_APP_USER must be a lowercase identifier "
-                "([a-z_][a-z0-9_]*, at most 63 characters)"
-            )
-        return self
+    nlp_worker: RolePassword
+    cv_worker: RolePassword
+    embedding_worker: RolePassword
+    decision_engine: RolePassword
+    api_gateway: RolePassword
+    mlops_worker: RolePassword
+    mlflow: RolePassword | None = None
+
+    def passwords(self) -> dict[str, str]:
+        """service -> password, for the services in `SERVICE_GRANTS`."""
+        return {
+            name: getattr(self, name).get_secret_value()
+            for name in type(self).model_fields
+            if name != "mlflow"
+        }
+
+
+class RetentionSettings(BaseSettings):
+    """How long personal data is kept (ADR-0022)."""
+
+    model_config = SettingsConfigDict(**{**_CONFIG, "env_prefix": "RETENTION_"})
+
+    content_days: int = Field(ge=1, le=3650)
+    # At least six months, so an appeal still finds who decided and why.
+    review_days: int = Field(ge=184, le=3650)

@@ -2,13 +2,14 @@
 """OpenTelemetry setup and trace propagation across Kafka (rule 10, ADR-0006).
 
 Services always get a real `TracerProvider`, so spans and trace ids exist even
-when exported is disabled (`OTEL_ENABLED=false`); only the exporter is skipped.
+when export is disabled (`OTEL_ENABLED=false`); only the exporter is skipped.
 Trace context crosses Kafka as W3C `traceparent` / `tracestate` message
 headers.
 """
 
 from __future__ import annotations
 
+import socket
 from collections.abc import Iterable
 
 from opentelemetry import context as otel_context
@@ -23,6 +24,19 @@ from safestream_common.config import ServiceSettings
 KafkaHeaders = list[tuple[str, bytes]]
 
 
+def service_resource(settings: ServiceSettings) -> Resource:
+    """Who emitted a signal; the same for traces, metrics and logs."""
+    return Resource.create(
+        {
+            "service.name": settings.service_name,
+            "service.version": settings.service_version,
+            # Tells replicas apart; the container id under Compose.
+            "service.instance.id": socket.gethostname(),
+            "deployment.environment": settings.environment,
+        }
+    )
+
+
 def build_tracer_provider(
     settings: ServiceSettings, *, span_processor: SpanProcessor | None = None
 ) -> TracerProvider:
@@ -32,15 +46,8 @@ def build_tracer_provider(
     one). Without it, an OTLP gRPC exporter is attached only when tracing is
     enabled.
     """
-    resource = Resource.create(
-        {
-            "service.name": settings.service_name,
-            "service.version": settings.service_version,
-            "deployment.environment": settings.environment,
-        }
-    )
     provider = TracerProvider(
-        resource=resource,
+        resource=service_resource(settings),
         sampler=ParentBased(
             TraceIdRatioBased(settings.otel_traces_sampler_ratio)
         ),
@@ -48,7 +55,7 @@ def build_tracer_provider(
     if span_processor is not None:
         provider.add_span_processor(span_processor)
     elif settings.otel_enabled:
-        # Imported lazily: the gPRC stack is heavy and unused when disabled.
+        # Imported lazily: the gRPC stack is heavy and unused when disabled.
         from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
             OTLPSpanExporter,
         )

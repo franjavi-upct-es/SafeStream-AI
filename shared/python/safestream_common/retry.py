@@ -31,9 +31,7 @@ class RetryPolicy:
 
     def delay(self, retry_number: int, rng: random.Random) -> float:
         """Full-jitter delay before retry `retry_number` (1-based)."""
-        cap = min(
-            self.max_delay_s, self.base_delay_s * 2 ** (retry_number - 1)
-        )
+        cap = min(self.max_delay_s, self.base_delay_s * 2 ** (retry_number - 1))
         return rng.uniform(0, cap)
 
 

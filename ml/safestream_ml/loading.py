@@ -4,12 +4,14 @@
 * `hf://org/repo` + revision: downloaded once into the Hugging Face cache
   (`HF_HOME`, a Docker volume in Compose) and reused afterwards.
 * `file:///path`: a directory produced by `save_pretrained` (e.g. by the
-  fine-tunning scripts), mounted read-only; never touches the network.
+  fine-tuning scripts), mounted read-only; never touches the network.
 
-MLflow `models:/` URIs join in Phase 5 (model registry).
+* `models:/name/version` + sha256: downloaded once from the MLflow registry
+  (`MLFLOW_TRACKING_URI`) and checked against the pinned digest at every start.
 """
 
 import logging
+import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,11 +40,31 @@ def resolve(spec: ModelSpec) -> PretrainedSource:
             revision=spec.revision,
             local_files_only=False,
         )
+    if spec.uri.startswith("models:/"):
+        return PretrainedSource(
+            name_or_path=str(_fetch_from_registry(spec)),
+            revision=None,
+            local_files_only=True,
+        )
     return PretrainedSource(
         name_or_path=spec.uri.removeprefix("file://"),
         revision=None,
         local_files_only=True,
     )
+
+
+def _fetch_from_registry(spec: ModelSpec) -> Path:
+    from safestream_ml.registry import fetch
+
+    tracking_uri = os.environ.get("MLFLOW_TRACKING_URI")
+    cache = os.environ.get("HF_HOME")
+    if not tracking_uri or not cache:
+        raise RuntimeError(
+            f"{spec.uri} needs MLFLOW_TRACKING_URI (the registyr) and "
+            "HF_HOME (the model cache)"
+        )
+    assert spec.revision is not None  # enforced by ModelSpec
+    return fetch(spec.uri, spec.revision, Path(cache) / "mlflow", tracking_uri)
 
 
 def make_world_readable(model_dir: Path) -> None:

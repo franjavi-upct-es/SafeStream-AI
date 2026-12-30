@@ -40,9 +40,7 @@ async def no_sleep(_s: float) -> None:
 
 
 class Handler:
-    def __init__(
-        self, failures: int = 0, exc: Exception | None = None
-    ) -> None:
+    def __init__(self, failures: int = 0, exc: Exception | None = None) -> None:
         self.failures = failures
         self.exc = exc or ConnectionError("db down")
         self.calls: list[ContentEvent] = []
@@ -362,9 +360,7 @@ async def test_per_topic_contracts_route_and_validate_each_record() -> None:
             [
                 record_of(EVENT),
                 record_of(result, topic="content.nlp.results"),
-                record_of(
-                    EVENT, topic="content.nlp.results"
-                ),  # wrong contract
+                record_of(EVENT, topic="content.nlp.results"),  # wrong contract
                 record_of(EVENT, topic="content.unknown"),
             ]
         ]
@@ -372,10 +368,7 @@ async def test_per_topic_contracts_route_and_validate_each_record() -> None:
     dlq = FakeProducerBackend()
     consumer = ContractConsumer(
         backend,
-        model={
-            "content.raw": ContentEvent,
-            "content.nlp.results": ModelResult,
-        },
+        model={"content.raw": ContentEvent, "content.nlp.results": ModelResult},
         handler=handler,
         dlq_producer=ContractProducer(dlq),
         dlq_topic="content.dlq",
@@ -389,7 +382,39 @@ async def test_per_topic_contracts_route_and_validate_each_record() -> None:
 
     assert seen == [EVENT, result]
     errors = sorted(
-        parse(DlqEnvelope, m["value"]).error.type
-        for m in dlq.on("content.dlq")
+        parse(DlqEnvelope, m["value"]).error.type for m in dlq.on("content.dlq")
     )
     assert errors == ["unexpected_schema", "unexpected_topic"]
+
+
+async def test_rejected_input_is_quoted_in_the_dlq_but_not_in_the_logs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from safestream_common.logging import configure_logging
+
+    document = json.loads(EVENT.to_json_bytes())
+    document["payload"]["metadata"] = "my secret diary"  # must be an object
+    backend = FakeConsumerBackend(
+        batches=[[record(json.dumps(document).encode())]]
+    )
+    dlq = FakeProducerBackend()
+    consumer = ContractConsumer(
+        backend,
+        model=ContentEvent,
+        handler=lambda event, record: no_sleep(0),
+        dlq_producer=ContractProducer(dlq),
+        dlq_topic="content.dlq",
+        service="s",
+        group_id="g",
+        retry_policy=NO_WAIT,
+        sleep=no_sleep,
+    )
+    configure_logging("s")
+    await run_until_drained(consumer, backend)
+
+    [envelope] = [parse(DlqEnvelope, m["value"]) for m in dlq.on("content.dlq")]
+    assert "my secret diary" in envelope.error.message
+    logged = capsys.readouterr().out
+    assert "message_dead_lettered" in logged
+    assert "my secret diary" not in logged
+    assert consumer.stats.last_error == "schema_validation"

@@ -27,7 +27,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from qdrant_client.http.exceptions import ResponseHandlingException
 
 from embedding_worker.config import AppSettings
-from embedding_worker.model import DecisionLookup, embedding_predict
+from embedding_worker.model import (
+    DecisionLookup,
+    ReviewLookup,
+    embedding_predict,
+)
 from safestream_common.consumer import (
     ConsumerBackend,
     ContractConsumer,
@@ -47,7 +51,9 @@ from safestream_common.worker_app import (
     inference_runtime,
     start_consumer,
 )
+from safestream_db.audit import ReviewOutcomes
 from safestream_db.decisions import DecisionRepository
+from safestream_db.mlops import model_registration
 from safestream_db.results import PostgresResultRepository, create_engine
 from safestream_ml.config import ModelSpec, load_models_config
 from safestream_ml.inference.embedding_predictor import TextEmbedder
@@ -87,6 +93,7 @@ def create_app(
     repository: ResultRepository | None = None,
     repository_ping: Callable[[], Awaitable[bool]] | None = None,
     decision_lookup: DecisionLookup | None = None,
+    review_lookup: ReviewLookup | None = None,
     vector_store: VectorStore | None = None,
     load: Callable[[ModelSpec], Awaitable[TextEmbedder]] = load_embedder,
     tracer_provider: TracerProvider | None = None,
@@ -108,13 +115,16 @@ def create_app(
 
         engine = None
         repo, ping, lookup = repository, repository_ping, decision_lookup
+        outcomes = review_lookup
         if repo is None or lookup is None:
             engine = create_engine(settings.database)
             postgres = PostgresResultRepository(engine)
             repo = repo or postgres
             ping = ping or postgres.ping
             lookup = lookup or DecisionRepository(engine)
-        assert ping is not None and lookup is not None
+            outcomes = outcomes or ReviewOutcomes(engine)
+        assert ping is not None and lookup is not None and outcomes is not None
+        reviews: ReviewLookup = outcomes
         decisions: DecisionLookup = lookup
         store = vector_store or VectorStore(
             create_client(settings.qdrant), settings.qdrant.collection
@@ -139,6 +149,7 @@ def create_app(
                 embedder,
                 store,
                 decisions,
+                reviews,
                 model_version=model.version,
                 neighbours_limit=w.neighbours_limit,
                 min_similarity=w.neighbour_min_similarity,
@@ -197,6 +208,7 @@ def create_app(
             producer_backend=producer_backend,
             consumer_backend=consumer_backend,
             extra_consumers=follow_decisions,
+            register=model_registration(engine, "embedding", spec),
         )
         base_status = runtime.status
         return dataclasses.replace(

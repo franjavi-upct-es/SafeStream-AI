@@ -36,6 +36,7 @@ from safestream_db.audit import (
 )
 from safestream_db.clients import ApiClientRepository
 from safestream_db.metrics import summary
+from safestream_db.mlops import model_health
 from safestream_db.results import create_engine
 from safestream_vectors.store import (
     SearchHit,
@@ -118,6 +119,7 @@ class Services:
     explainer: Explainer
     media: MediaStore
     metrics: Summary
+    models: Summary
     database_ping: Callable[[], Awaitable[bool]]
     closers: list[Callable[[], Awaitable[Any]]] = field(default_factory=list)
 
@@ -172,6 +174,9 @@ async def build_services(settings: AppSettings, tracer: Any) -> Services:
     async def metrics(window_minutes: int) -> dict[str, Any]:
         return await summary(engine, window_minutes=window_minutes)
 
+    async def models(window_minutes: int) -> dict[str, Any]:
+        return await model_health(engine, window_minutes=window_minutes)
+
     return Services(
         clients=ApiClientRepository(engine),
         limiter=RateLimiter(
@@ -190,6 +195,7 @@ async def build_services(settings: AppSettings, tracer: Any) -> Services:
             settings.storage, max_bytes=settings.gateway.media_max_bytes
         ),
         metrics=metrics,
+        models=models,
         database_ping=database_ping,
         closers=[
             engine.dispose,

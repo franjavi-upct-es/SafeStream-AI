@@ -32,6 +32,17 @@ def kafka() -> str:
     return f"{env('REDPANDA_EXTERNAL_ADVERTISED_HOST')}:{env('REDPANDA_KAFKA_HOST_PORT')}"
 
 
+def kafka_login() -> dict[str, Any]:
+    """aiokafka options for the superuser: tests read and write any topic."""
+    return {
+        "bootstrap_servers": kafka(),
+        "security_protocol": env("KAFKA_SECURITY_PROTOCOL"),
+        "sasl_mechanism": env("KAFKA_SASL_MECHANISM"),
+        "sasl_plain_username": "safestream-admin",
+        "sasl_plain_password": env("KAFKA_ADMIN_PASSWORD"),
+    }
+
+
 def get_json(url: str) -> tuple[int, Any]:
     try:
         with urllib.request.urlopen(url, timeout=10) as response:
@@ -63,7 +74,7 @@ async def query(sql: str, **params: Any) -> list[dict[str, Any]]:
 async def read_topic(topic: str, want: int, timeout_s: float) -> list[Any]:
     consumer = AIOKafkaConsumer(
         topic,
-        bootstrap_servers=kafka(),
+        **kafka_login(),
         group_id=f"it-{uuid.uuid4()}",
         auto_offset_reset="earliest",
         enable_auto_commit=False,

@@ -3,11 +3,14 @@
 metadata; `safestream-db check` fails when they drift."""
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     Column,
+    Computed,
     DateTime,
     Float,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     MetaData,
@@ -158,7 +161,8 @@ pending_decisions = Table(
 
 # The content itself, as received on content.raw, so auditors can read what
 # they judge (ADR-0018). Written by decision-engine, which already consumes
-# content.raw. Insert-only; retention is a deployment policy (Phase 5 job).
+# content.raw. Insert-only for the services; `purge_expired()` deletes rows
+# older than the retention period (ADR-0022).
 content_events = Table(
     "content_events",
     metadata,
@@ -177,6 +181,13 @@ content_events = Table(
         nullable=False,
         server_default=func.now(),
     ),
+    # Lets mlops-worker watch input drift without being allowed to read text.
+    Column(
+        "text_length",
+        Integer,
+        Computed("char_length(text)", persisted=True),
+        nullable=True,
+    ),
     CheckConstraint("content_type IN ('text', 'image')", name="content_type"),
     CheckConstraint(
         "(content_type = 'text' AND text IS NOT NULL AND media_ref IS NULL)"
@@ -184,6 +195,7 @@ content_events = Table(
         name="payload_matches_type",
     ),
     Index("ix_content_events_content_id", "content_id"),
+    Index("ix_content_events_stored_at", "stored_at"),
 )
 
 # API clients of the gateway (ADR-0017). Keys are stored as SHA-256 only.
@@ -296,4 +308,141 @@ audit_reviews = Table(
     Index(
         "ix_audit_reviews_decision_created", "decision_event_id", "created_at"
     ),
+)
+
+
+# -- MLOps (Phase 5, ADR-0021) --------------------------------------------------
+
+# Every model a worker has served, recorded by the worker before it consumes
+# anything. `model_version` in results and decisions points here, and from
+# here to the exact weights: a pinned Hub commit or an MLflow version.
+model_versions = Table(
+    "model_versions",
+    metadata,
+    Column("worker", String(16), primary_key=True),
+    Column("name", Text, primary_key=True),
+    Column("version", String(64), primary_key=True),
+    Column("uri", Text, nullable=False),
+    Column("revision", Text, nullable=True),
+    Column("task", String(32), nullable=False),
+    Column("spec_sha256", String(64), nullable=False),
+    Column("spec", JSONB, nullable=False),
+    Column(
+        "first_served_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    CheckConstraint("worker IN ('nlp', 'cv', 'embedding')", name="worker"),
+    CheckConstraint("spec_sha256 ~ '^[0-9a-f]{64}$'", name="sha256_hex"),
+)
+
+# Reference labels from content.ground_truth (ADR-0009). Insert-only, and
+# readable by mlops-worker alone: nothing that decides may see them.
+ground_truth = Table(
+    "ground_truth",
+    metadata,
+    Column("event_id", UUID(as_uuid=True), primary_key=True),
+    Column("content_id", UUID(as_uuid=True), nullable=False),
+    Column("source", String(64), nullable=False),
+    Column("taxonomy", String(64), nullable=False),
+    Column("labels", JSONB, nullable=False),
+    Column("occurred_at", DateTime(timezone=True), nullable=False),
+    Column("schema_version", String(16), nullable=False),
+    Column(
+        "stored_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    Index("ix_ground_truth_content_id", "content_id", "occurred_at"),
+)
+
+# What "normal" looks like for one model version and feature: the first values
+# it produced, frozen. Drift is always measured against this sample.
+drift_baselines = Table(
+    "drift_baselines",
+    metadata,
+    Column("worker", String(16), primary_key=True),
+    Column("model_version", Text, primary_key=True),
+    Column("feature", String(96), primary_key=True),
+    Column("samples", ARRAY(Float), nullable=False),
+    Column("window_start", DateTime(timezone=True), nullable=False),
+    Column("window_end", DateTime(timezone=True), nullable=False),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    CheckConstraint("cardinality(samples) > 0", name="has_samples"),
+)
+
+# One row per model version (or, for `pipeline`, per policy version) and run
+# of the monitor: drift, quality against ground truth, and what to do.
+model_reports = Table(
+    "model_reports",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("worker", String(16), nullable=False),
+    Column("model_name", Text, nullable=False),
+    Column("model_version", Text, nullable=False),
+    Column("window_start", DateTime(timezone=True), nullable=False),
+    Column("window_end", DateTime(timezone=True), nullable=False),
+    Column("recommendation", String(16), nullable=False),
+    Column("reasons", JSONB, nullable=False),
+    Column("drift", JSONB, nullable=False),
+    Column("evaluation", JSONB, nullable=False),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    CheckConstraint("worker IN ('nlp', 'cv', 'pipeline')", name="worker"),
+    CheckConstraint(
+        "recommendation IN ('none', 'investigate', 'retrain')",
+        name="recommendation",
+    ),
+    Index("ix_model_reports_created_at", "created_at"),
+)
+
+# -- retention (Phase 5, ADR-0022) ----------------------------------------------
+
+# The one row `purge_expired()` obeys. Written by `safestream-db migrate` from
+# the environment; no service role can change it.
+retention_policy = Table(
+    "retention_policy",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=False),
+    Column("content_days", Integer, nullable=False),
+    Column("review_days", Integer, nullable=False),
+    Column(
+        "updated_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    CheckConstraint("id = 1", name="single_row"),
+    CheckConstraint("content_days >= 1", name="content_days"),
+    # Six calendar months are at most 184 days: the period in which a
+    # moderation decision can be appealed under the DSA (Art. 20).
+    CheckConstraint("review_days >= 184", name="review_days"),
+)
+
+# Proof that retention runs, and what each run removed.
+retention_runs = Table(
+    "retention_runs",
+    metadata,
+    Column("id", BigInteger, Identity(always=True), primary_key=True),
+    Column(
+        "ran_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    ),
+    Column("content_days", Integer, nullable=False),
+    Column("review_days", Integer, nullable=False),
+    Column("content_deleted", BigInteger, nullable=False),
+    Column("reviews_anonymised", BigInteger, nullable=False),
 )

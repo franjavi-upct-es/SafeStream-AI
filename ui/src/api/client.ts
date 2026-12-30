@@ -8,6 +8,7 @@ import type {
   Explanation,
   Me,
   MetricsSummary,
+  ModelHealth,
   QueuePage,
   ReviewAction,
   ReviewCreated,
@@ -167,6 +168,11 @@ export class Api {
     return this.request(`/v1/metrics/summary?window_minutes=${windowMinutes}`);
   }
 
+  /** Latest check of every model, and where each served model came from. */
+  modelHealth(): Promise<ModelHealth> {
+    return this.request('/v1/models');
+  }
+
   /** The image behind a decision, as an object URL (revoke it when done). */
   async mediaUrl(path: string): Promise<string> {
     const response = await this.fetcher(path, {
@@ -187,6 +193,7 @@ export class Api {
 
 const STORAGE_KEY = 'safestream.apiKey';
 
+/** Session-scoped key storage: gone when the tab closes. */
 export const keyStore = {
   load(): string | null {
     try {

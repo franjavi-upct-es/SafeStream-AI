@@ -15,5 +15,5 @@ RUN npm run build
 FROM ${NGINX_IMAGE}
 COPY ui/nginx/default.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
-ENV UI_HTTP_PORT=8080
+ENV UI_HTTP_PORT=8080 NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1
 EXPOSE 8080

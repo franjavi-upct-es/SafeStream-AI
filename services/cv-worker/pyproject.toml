@@ -8,10 +8,10 @@ version = "0.1.0"
 description = "SafeStream AI image inference worker"
 requires-python = ">=3.12"
 dependencies = [
-  "safestream-common[s3]", # consumer, handler, health, S3 client
-  "safestream-db",         # model_results persistence
-  "safestream-ml",         # image predictor, decoding limits, models.yaml
-  "uvicorn>=0.32,<1",      # ASGI server for the probes
+  "safestream-common[s3]",             # consumer, handler, health, S3 client
+  "safestream-db",                     # model_results persistence
+  "safestream-ml[inference,registry]", # image predictor, decoding limits, models.yaml
+  "uvicorn>=0.32,<1",                  # ASGI server for the probes
 ]
 
 [project.scripts]

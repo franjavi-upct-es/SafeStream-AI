@@ -17,8 +17,12 @@ from safestream_common.schemas import (
 )
 from safestream_db.cli import alembic_config
 from safestream_db.results import result_to_row, row_to_result
-from safestream_db.roles import APP_COLUMN_PRIVILEGES, APP_PRIVILEGES
-from safestream_db.settings import AppRoleSettings, DatabaseSettings
+from safestream_db.roles import SERVICE_GRANTS
+from safestream_db.settings import (
+    DatabaseSettings,
+    RetentionSettings,
+    RoleSettings,
+)
 from safestream_db.tables import metadata, model_results
 
 
@@ -27,7 +31,7 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     import os
 
     for name in list(os.environ):
-        if name.startswith("POSTGRES_"):
+        if name.startswith(("POSTGRES_", "RETENTION_")):
             monkeypatch.delenv(name, raising=False)
 
 
@@ -58,17 +62,26 @@ def test_url_escapes_credentials_and_hides_password() -> None:
     assert "p@ss" not in str(url)
 
 
-@pytest.mark.parametrize(
-    "name", ["Worker", "1worker", "a-b", "x" * 64, "a;drop"]
-)
-def test_app_role_names_must_be_plain_identifiers(name: str) -> None:
-    with pytest.raises(ValidationError):
-        AppRoleSettings(app_user=name, app_password="long-enough-password")  # type: ignore[arg-type]
+PASSWORDS = {name: f"password-of-{name}" for name in SERVICE_GRANTS}
 
 
-def test_app_role_password_has_a_minimum_length() -> None:
+def test_every_service_role_needs_its_own_password() -> None:
+    with pytest.raises(ValidationError) as info:
+        RoleSettings()  # type: ignore[call-arg]
+    assert {e["loc"][0] for e in info.value.errors()} == set(SERVICE_GRANTS)
     with pytest.raises(ValidationError):
-        AppRoleSettings(app_user="safestream_app", app_password="short")  # type: ignore[arg-type]
+        RoleSettings(**{**PASSWORDS, "api_gateway": "short"})  # type: ignore[arg-type]
+
+    settings = RoleSettings(**PASSWORDS, mlflow="password-of-mlflow")  # type: ignore[arg-type]
+    assert settings.passwords() == PASSWORDS  # mlflow is not one of ours
+
+
+def test_reviews_are_kept_for_at_least_six_months() -> None:
+    RetentionSettings(content_days=30, review_days=184)
+    with pytest.raises(ValidationError):
+        RetentionSettings(content_days=30, review_days=183)
+    with pytest.raises(ValidationError):
+        RetentionSettings(content_days=0, review_days=184)
 
 
 def make_result(**overrides: object) -> ModelResult:
@@ -125,25 +138,65 @@ def test_rows_cover_every_column_except_server_defaults() -> None:
 
 def test_revision_history_is_linear_with_a_single_head() -> None:
     scripts = ScriptDirectory.from_config(alembic_config())
-    assert scripts.get_heads() == ["0003"]
+    assert scripts.get_heads() == ["0004"]
     assert [r.revision for r in scripts.walk_revisions()] == [
+        "0004",
         "0003",
         "0002",
         "0001",
     ]
 
 
-def test_every_table_has_explicit_app_privileges() -> None:
-    assert set(APP_PRIVILEGES) == set(metadata.tables)
-    # Audit tables are insert-only; only the join's working state is mutable.
-    for table, privileges in APP_PRIVILEGES.items():
-        mutable = "UPDATE" in privileges or "DELETE" in privileges
-        assert mutable == (table == "pending_decisions"), table
-        assert "TRUNCATE" not in privileges
-    # The one column-level exception: revoking an API client.
-    assert APP_COLUMN_PRIVILEGES == {
-        "api_clients": {"UPDATE": ("revoked_at",)}
+def writers(table: str) -> set[str]:
+    return {
+        service
+        for service, grants in SERVICE_GRANTS.items()
+        if "INSERT" in grants.tables.get(table, ())
     }
+
+
+def test_each_table_is_written_by_the_services_that_own_it() -> None:
+    assert writers("decisions") == {"decision_engine"}  # rule 4
+    assert writers("policy_versions") == {"decision_engine"}
+    assert writers("content_events") == {"decision_engine"}
+    assert writers("audit_reviews") == {"api_gateway"}
+    assert writers("api_clients") == {"api_gateway"}
+    assert writers("ground_truth") == {"mlops_worker"}
+    workers = {"nlp_worker", "cv_worker", "embedding_worker"}
+    assert writers("model_results") == writers("model_versions") == workers
+    # Only the owner (safestream-db migrate, purge_expired) writes these.
+    assert writers("retention_policy") == writers("retention_runs") == set()
+
+
+def test_only_the_working_table_is_mutable() -> None:
+    for service, grants in SERVICE_GRANTS.items():
+        assert set(grants.tables) <= set(metadata.tables), service
+        for table, privileges in grants.tables.items():
+            assert "TRUNCATE" not in privileges
+            mutable = {"UPDATE", "DELETE"} & set(privileges)
+            assert bool(mutable) == (table == "pending_decisions"), (
+                service,
+                table,
+            )
+    updates = {
+        (service, table, columns)
+        for service, grants in SERVICE_GRANTS.items()
+        for table, by_privilege in grants.columns.items()
+        for privilege, columns in by_privilege.items()
+        if privilege != "SELECT"
+    }
+    assert updates == {("api_gateway", "api_clients", ("revoked_at",))}
+
+
+def test_nothing_that_decides_can_see_ground_truth_or_text() -> None:
+    readers = {
+        s for s, g in SERVICE_GRANTS.items() if "ground_truth" in g.tables
+    }
+    assert readers == {"mlops_worker"}  # ADR-0009
+    monitor = SERVICE_GRANTS["mlops_worker"]
+    assert "content_events" not in monitor.tables
+    visible = monitor.columns["content_events"]["SELECT"]
+    assert not {"text", "media_ref", "metadata"} & set(visible)
 
 
 def test_decision_round_trips_through_a_row() -> None:
@@ -213,7 +266,10 @@ def test_content_rows_cover_every_column_except_server_defaults() -> None:
         "hello", source="api", metadata={"lang": "en"}
     )
     row = content_to_row(event)
-    assert set(row) == {c.name for c in content_events.columns} - {"stored_at"}
+    assert set(row) == {c.name for c in content_events.columns} - {
+        "stored_at",
+        "text_length",
+    }
     stored = row_to_content(row)
     assert (stored.text, stored.media_ref, stored.metadata) == (
         "hello",

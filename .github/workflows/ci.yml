@@ -6,208 +6,227 @@
 name: CI
 
 on:
-    push:
-        branches: [main]
-    pull_request:
-        branches: [main]
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
 
 concurrency:
-    group: ${{ github.workflow }}-${{ github.ref }}
-    cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
-    contents: read
+  contents: read
 
 env:
-    PYTHON_VERSION: "3.12"
-    # Must be able to read uv.lock (lock revision 3 needs uv >= 0.6).
-    UV_VERSION: "0.11.32"
+  PYTHON_VERSION: '3.12'
+  # Must be able to read uv.lock (lock revision 3 needs uv >= 0.6).
+  UV_VERSION: '0.11.32'
 
 jobs:
-    # -----------------------------------------------------------------------
-    # Contracts: JSON Schemas are valid draft 2020-12, fixtures behave as
-    # labelled, and the Pydantic mirrors agree with the schemas (ADR-0011).
-    # -----------------------------------------------------------------------
-    contracts:
-        name: Contracts (JSON Schema)
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@v4
+  # -----------------------------------------------------------------------
+  # Contracts: JSON Schemas are valid draft 2020-12, fixtures behave as
+  # labelled, and the Pydantic mirrors agree with the schemas (ADR-0011).
+  # -----------------------------------------------------------------------
+  contracts:
+    name: Contracts (JSON Schema)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-            - name: Install uv
-              uses: astral-sh/setup-uv@v5
-              with:
-                  version: ${{ env.UV_VERSION }}
-                  python-version: ${{ env.PYTHON_VERSION }}
-                  enable-cache: true
-                  cache-dependency-glob: uv.lock
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
-            - name: Sync workspace
-              run: make sync
+      - name: Sync workspace
+        run: make sync
 
-            - name: Validate schemas and examples
-              run: make schemas-check
+      - name: Validate schemas and examples
+        run: make schemas-check
 
-    # -----------------------------------------------------------------------
-    # Python: lint, strict type-check and unit tests for every workspace member.
-    # -----------------------------------------------------------------------
-    python:
-        name: Python (lint, types, unit tests)
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@v4
+  # -----------------------------------------------------------------------
+  # Python: lint, strict type-check and unit tests for every workspace member.
+  # -----------------------------------------------------------------------
+  python:
+    name: Python (lint, types, unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-            - name: Install uv
-              uses: astral-sh/setup-uv@v5
-              with:
-                  version: ${{ env.UV_VERSION }}
-                  python-version: ${{ env.PYTHON_VERSION }}
-                  enable-cache: true
-                  cache-dependency-glob: uv.lock
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
-            - name: Sync workspace
-              run: make sync
+      - name: Sync workspace
+        run: make sync
 
-            - name: Lint
-              run: make lint
+      - name: Lint
+        run: make lint
 
-            - name: Type-check
-              run: make typecheck
+      - name: Type-check
+        run: make typecheck
 
-            - name: Unit tests
-              run: make test
+      - name: Unit tests
+        run: make test
 
-            - name: Wheel ships the JSON Schemas
-              run: |
-                  uv build --package safestream-common --wheel --out-dir dist
-                  python -m zipfile -l dist/safestream_common-*.whl \
-                    | grep -q "safestream_common/_schemas/content_event.schema.json"
+      - name: Wheel ships the JSON Schemas
+        run: |
+          uv build --package safestream-common --wheel --out-dir dist
+          python -m zipfile -l dist/safestream_common-*.whl \
+            | grep -q "safestream_common/_schemas/content_event.schema.json"
 
-    # -----------------------------------------------------------------------
-    # UI: lint, types, unit tests (Vitest + Testing Library), production build.
-    # -----------------------------------------------------------------------
-    ui:
-        name: UI (lint, types, tests, build)
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@v4
+  # -----------------------------------------------------------------------
+  # UI: lint, types, unit tests (Vitest + Testing Library), production build.
+  # -----------------------------------------------------------------------
+  ui:
+    name: UI (lint, types, tests, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-            - uses: actions/setup-node@v4
-              with:
-                  node-version-file: ui/.nvmrc
-                  cache: npm
-                  cache-dependency-path: ui/package-lock.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ui/.nvmrc
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
 
-            - name: Install
-              run: make ui-install
+      - name: Install
+        run: make ui-install
 
-            - name: Lint, type-check, test and build
-              run: make ui-ci
+      - name: Lint, type-check, test and build
+        run: make ui-ci
 
-    # -----------------------------------------------------------------------
-    # Compose and shell: the stack definition resolves against .env.example
-    # and every infra script passes shellcheck.
-    # -----------------------------------------------------------------------
-    compose:
-        name: Compose config and shell scripts
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@v4
+  # -----------------------------------------------------------------------
+  # Compose and shell: the stack definition resolves against .env.example
+  # and every infra script passes shellcheck.
+  # -----------------------------------------------------------------------
+  compose:
+    name: Compose config and shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-            - name: Compose config resolves with .env.example
-              run: |
-                  cp .env.example .env
-                  docker compose config --quiet
-                  docker compose --profile dev config --quiet
-                  docker compose --profile core config --quiet
+      - name: Compose config resolves with .env.example
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose --profile dev config --quiet
+          docker compose --profile core config --quiet
+          docker compose --profile "*" config --quiet
 
-            - name: Compose refuses to start without .env
-              run: |
-                  rm .env
-                  ! docker compose config --quiet 2>/dev/null
+      - name: Prometheus and Collector accept their configuration
+        run: |
+          docker run --rm -v "$PWD/infra/observability/prometheus:/etc/prometheus:ro" \
+            --entrypoint promtool prom/prometheus:v3.13.7 \
+            check config /etc/prometheus/prometheus.yml
+          docker run --rm -v "$PWD/infra/observability/otel-collector:/etc/otelcol:ro" \
+            otel/opentelemetry-collector-contrib:0.167.0 \
+            validate --config=/etc/otelcol/config.yaml
 
-            - name: Shellcheck
-              run: shellcheck infra/scripts/*.sh
+      - name: Compose refuses to start without .env
+        run: |
+          rm .env
+          ! docker compose config --quiet 2>/dev/null
 
-    # -----------------------------------------------------------------------
-    # Integration: bring core + ml up from scratch and run every integration
-    # test (Phase 1 smoke, database, Phase 2 workers, Phase 3 decisions and
-    # search). The producer reads a generated Jigsaw-format CSV and the workers
-    # serve tiny random models, so nothing is downloaded and no dataset or
-    # weights are committed.
-    # -----------------------------------------------------------------------
-    integration:
-        name: Integration (core + ml stack)
-        runs-on: ubuntu-latest
-        needs: [contracts, python, ui, compose]
-        timeout-minutes: 45
-        steps:
-            - uses: actions/checkout@v4
+      - name: Shellcheck
+        run: shellcheck infra/scripts/*.sh
 
-            - name: Install uv
-              uses: astral-sh/setup-uv@v5
-              with:
-                  version: ${{ env.UV_VERSION }}
-                  python-version: ${{ env.PYTHON_VERSION }}
-                  enable-cache: true
-                  cache-dependency-glob: uv.lock
+  # -----------------------------------------------------------------------
+  # Integration: bring core, ml and observability up from scratch and run
+  # every integration test (Phases 1-5). The producer reads a generated
+  # Jigsaw-format CSV and the workers serve tiny random models, so nothing is
+  # downloaded and no dataset or weights are committed.
+  # -----------------------------------------------------------------------
+  integration:
+    name: Integration (full stack)
+    runs-on: ubuntu-latest
+    needs: [contracts, python, ui, compose]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
 
-            - name: Sync workspace
-              run: make sync
+      # The images need about 15 GB; the runner ships toolchains we never use.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
 
-            - name: Prepare .env, a generated Jigsaw CSV and tiny models
-              run: |
-                  cp .env.example .env
-                  sed -i 's/^PRODUCER_TEXT_SOURCE=.*/PRODUCER_TEXT_SOURCE=jigsaw/' .env
-                  sed -i 's/^ENVIRONMENT=.*/ENVIRONMENT=ci/' .env
-                  sed -i 's#^MODELS_CONFIG_PATH=.*#MODELS_CONFIG_PATH=/models/models.yaml#' .env
-                  uv run python tests/integration/make_jigsaw_csv.py data/jigsaw/train.csv 300
-                  make models-tiny
-                  # Expose .env to later steps (bake interpolates the compose file).
-                  grep -E '^[A-Z_]+=' .env >> "$GITHUB_ENV"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
-            - uses: docker/setup-buildx-action@v3
+      - name: Sync workspace
+        run: make sync
 
-            # MinIO is compiled from source (ADR-0012) and the workers install
-            # CPU torch; the GHA cache keeps repeat builds to seconds.
-            - name: Build images
-              uses: docker/bake-action@v5
-              with:
-                  files: docker-compose.yml
-                  load: true
-                  set: |
-                      *.cache-from=type=gha
-                      *.cache-to=type=gha,mode=max
+      - name: Prepare .env, a generated Jigsaw CSV and tiny models
+        run: |
+          cp .env.example .env
+          sed -i 's/^PRODUCER_TEXT_SOURCE=.*/PRODUCER_TEXT_SOURCE=jigsaw/' .env
+          sed -i 's/^ENVIRONMENT=.*/ENVIRONMENT=ci/' .env
+          sed -i 's#^MODELS_CONFIG_PATH=.*#MODELS_CONFIG_PATH=/models/models.yaml#' .env
+          sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=core,ml,observability/' .env
+          sed -i 's/^OTEL_ENABLED=.*/OTEL_ENABLED=true/' .env
+          # Small windows, so the model checks finish within the test run.
+          sed -i 's/^MLOPS_INTERVAL_S=.*/MLOPS_INTERVAL_S=10/' .env
+          sed -i 's/^MLOPS_BASELINE_SIZE=.*/MLOPS_BASELINE_SIZE=200/' .env
+          sed -i 's/^MLOPS_MIN_LABELLED=.*/MLOPS_MIN_LABELLED=50/' .env
+          uv run python tests/integration/make_jigsaw_csv.py data/jigsaw/train.csv 300
+          make models-tiny
+          # Expose .env to later steps (bake interpolates the compose file).
+          grep -E '^[A-Z_]+=' .env >> "$GITHUB_ENV"
 
-            - name: Images contain the checked-out code
-              run: infra/scripts/check-image-sources.sh
+      - uses: docker/setup-buildx-action@v3
 
-            - name: Start core and ml profiles
-              run: docker compose up --detach --no-build --wait --wait-timeout 600
+      # MinIO is compiled from source (ADR-0012) and the workers install
+      # CPU torch; the GHA cache keeps repeat builds to seconds.
+      - name: Build images
+        uses: docker/bake-action@v5
+        with:
+          files: docker-compose.yml
+          load: true
+          set: |
+            *.cache-from=type=gha
+            *.cache-to=type=gha,mode=max
 
-            - name: Health summary
-              run: make health
+      - name: Images contain the checked-out code
+        run: infra/scripts/check-image-sources.sh
 
-            - name: Integration tests
-              run: make smoke
+      - name: Start every profile but dev
+        run: docker compose up --detach --no-build --wait --wait-timeout 600
 
-            - name: Init jobs are idempotent
-              run: |
-                  docker compose run --rm -T redpanda-init
-                  docker compose run --rm -T minio-init
-                  docker compose run --rm -T db-migrate
+      - name: Health summary
+        run: make health
 
-            - name: Latency report
-              run: |
-                  make latency | tee latency.md
-                  cat latency.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Integration tests
+        run: make smoke
 
-            - name: Logs on failure
-              if: failure()
-              run: |
-                  make health || true
-                  docker compose logs --no-color --tail 200
+      - name: Init jobs are idempotent
+        run: |
+          docker compose run --rm -T redpanda-init
+          docker compose run --rm -T minio-init
+          docker compose run --rm -T db-migrate
 
-            - name: Tear down
-              if: always()
-              run: make clean
+      - name: Latency report
+        run: |
+          make latency | tee latency.md
+          cat latency.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          make health || true
+          docker compose logs --no-color --tail 200
+
+      - name: Tear down
+        if: always()
+        run: make clean

@@ -31,6 +31,7 @@ from typing import Any
 import boto3
 import pytest
 from aiokafka import AIOKafkaConsumer, ConsumerRecord
+from stack import kafka_login
 
 from safestream_common.config import TopicSettings
 from safestream_common.schemas import ContentEvent, GroundTruth, parse
@@ -52,7 +53,6 @@ def env(name: str) -> str:
 @dataclass(frozen=True)
 class Stack:
     host: str
-    kafka: str
     producer_url: str
     minio_url: str
     qdrant_url: str
@@ -64,7 +64,6 @@ def stack() -> Stack:
     host = env("HOST_BIND_ADDRESS")
     return Stack(
         host=host,
-        kafka=f"{env('REDPANDA_EXTERNAL_ADVERTISED_HOST')}:{env('REDPANDA_KAFKA_HOST_PORT')}",
         producer_url=f"http://{host}:{env('PRODUCER_HTTP_HOST_PORT')}",
         minio_url=f"http://{host}:{env('MINIO_API_HOST_PORT')}",
         qdrant_url=f"http://{host}:{env('QDRANT_HTTP_HOST_PORT')}",
@@ -84,7 +83,6 @@ def http_get(
 
 
 async def consume(
-    bootstrap: str,
     topic: str,
     *,
     want: int,
@@ -95,7 +93,7 @@ async def consume(
     once `until(records)` holds."""
     consumer = AIOKafkaConsumer(
         topic,
-        bootstrap_servers=bootstrap,
+        **kafka_login(),
         group_id=f"smoke-{uuid.uuid4()}",
         auto_offset_reset="earliest",
         enable_auto_commit=False,
@@ -124,7 +122,6 @@ async def consume(
 def raw_records(stack: Stack) -> list[ConsumerRecord[bytes, bytes]]:
     records = asyncio.run(
         consume(
-            stack.kafka,
             TopicSettings().raw,
             want=SAMPLE_SIZE,
             timeout_s=CONSUME_TIMEOUT_S,
@@ -176,7 +173,7 @@ def test_producer_reports_no_failures(stack: Stack) -> None:
 
 def test_every_contract_topic_exists(stack: Stack) -> None:
     async def topics() -> set[str]:
-        consumer = AIOKafkaConsumer(bootstrap_servers=stack.kafka)
+        consumer = AIOKafkaConsumer(**kafka_login())
         await consumer.start()
         try:
             return await consumer.topics()
@@ -199,9 +196,7 @@ def test_events_are_keyed_and_carry_contract_headers(
         assert headers["schema"] == "content_event"
         assert headers["schema_version"] == event.schema_version
         assert headers["idempotency_key"] == event.idempotency_key
-        assert TRACEPARENT.match(headers["traceparent"]), headers[
-            "traceparent"
-        ]
+        assert TRACEPARENT.match(headers["traceparent"]), headers["traceparent"]
 
 
 def test_stream_mixes_text_and_images(raw_events: list[ContentEvent]) -> None:
@@ -245,7 +240,7 @@ def test_ground_truth_matches_content_events(stack: Stack) -> None:
 
     async def both() -> tuple[list[Any], list[Any]]:
         truth = await consume(
-            stack.kafka, TopicSettings().ground_truth, want=10, timeout_s=30
+            TopicSettings().ground_truth, want=10, timeout_s=30
         )
         wanted = {parse(GroundTruth, r.value).content_id for r in truth}
 
@@ -256,7 +251,6 @@ def test_ground_truth_matches_content_events(stack: Stack) -> None:
             return all(str(c).encode() in seen for c in wanted)
 
         raw = await consume(
-            stack.kafka,
             TopicSettings().raw,
             want=1_000_000,
             timeout_s=60,

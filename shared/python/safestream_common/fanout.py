@@ -11,7 +11,12 @@ dependency.
 
 Message envelope (internal, versioned by `v`):
 
-    {"type": "decision" | "review", "v": 1, "data": {...}}
+    {"type": "decision" | "review", "v": 1, "data": {...},
+     "trace": {"traceparent": "..."}}
+
+`trace` is optional: `publish` adds the caller's trace context so the live
+push joins the trace of the content it is about, and the gateway removes it
+before anything reaches a browser.
 """
 
 import asyncio
@@ -21,6 +26,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Literal, Protocol
+
+from opentelemetry import context as otel_context
+from opentelemetry import propagate
 
 from safestream_common.config import RedisSettings
 from safestream_common.logging import get_logger
@@ -49,6 +57,19 @@ class Broker(Protocol):
     async def ping(self) -> bool: ...
 
     async def close(self) -> None: ...
+
+
+def with_trace(message: dict[str, Any]) -> dict[str, Any]:
+    """`message` plus the current trace context, when there is one."""
+    carrier: dict[str, str] = {}
+    propagate.inject(carrier)
+    return {**message, "trace": carrier} if carrier else message
+
+
+def pop_trace(message: dict[str, Any]) -> otel_context.Context:
+    """Remove and decode the trace context `with_trace` added."""
+    carrier = message.pop("trace", None)
+    return propagate.extract(carrier if isinstance(carrier, dict) else {})
 
 
 def _iso(value: datetime) -> str:
@@ -135,7 +156,9 @@ class RedisBroker:
         return self._client
 
     async def publish(self, channel: str, message: dict[str, Any]) -> int:
-        payload = json.dumps(message, separators=(",", ":")).encode()
+        payload = json.dumps(
+            with_trace(message), separators=(",", ":")
+        ).encode()
         return int(await self._client.publish(channel, payload))
 
     @asynccontextmanager
@@ -188,7 +211,7 @@ class InMemoryBroker:
         if self.fail:
             raise ConnectionError("broker unavailable")
         # Round-trip through JSON, as Redis would.
-        decoded = json.loads(json.dumps(message))
+        decoded = json.loads(json.dumps(with_trace(message)))
         self.published.append((channel, decoded))
         queues = self._subscribers.get(channel, [])
         for queue in queues:

@@ -127,9 +127,7 @@ class ReviewRepository:
                     (
                         await conn.execute(
                             audit_reviews.insert()
-                            .values(
-                                **review_to_row(review, previous_review_id)
-                            )
+                            .values(**review_to_row(review, previous_review_id))
                             .returning(*audit_reviews.c)
                         )
                     )
@@ -174,6 +172,30 @@ class ReviewRepository:
         async with self._engine.connect() as conn:
             rows = (await conn.execute(query)).mappings().all()
         return [row_to_review(r) for r in rows]
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewOutcome:
+    action: str
+    final_decision: str | None
+
+
+class ReviewOutcomes:
+    """What was decided about a decision, not by whom or with which words:
+    embedding-worker's role cannot read `reviewer_id` or `note`."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._engine = engine
+
+    async def of(self, decision_event_id: UUID) -> list[ReviewOutcome]:
+        """Oldest first, the order they must be applied in."""
+        query = (
+            select(audit_reviews.c.action, audit_reviews.c.final_decision)
+            .where(audit_reviews.c.decision_event_id == decision_event_id)
+            .order_by(audit_reviews.c.created_at, audit_reviews.c.event_id)
+        )
+        async with self._engine.connect() as conn:
+            return [ReviewOutcome(*row) for row in await conn.execute(query)]
 
 
 # -- read models --------------------------------------------------------------
@@ -303,9 +325,7 @@ class DecisionViews:
     def __init__(self, engine: AsyncEngine) -> None:
         self._engine = engine
 
-    async def latest_for_content(
-        self, content_id: UUID
-    ) -> DecisionView | None:
+    async def latest_for_content(self, content_id: UUID) -> DecisionView | None:
         """The decision of the newest decided revision of a content item."""
         query = text(
             f"{_VIEW} WHERE d.content_id = :content_id"
@@ -331,7 +351,13 @@ class DecisionViews:
 
     async def queue(self, spec: QueueFilter) -> Page:
         """Keyset-paginated decisions, filtered by verdict and review state."""
-        where: list[str] = []
+        # Once retention removed the content there is nothing left to judge.
+        # The day of grace covers a verdict that is stored before its
+        # content event.
+        where: list[str] = [
+            "(view_source IS NOT NULL"
+            " OR d.created_at > now() - interval '1 day')"
+        ]
         params: dict[str, Any] = {"limit": spec.limit + 1}
         if spec.decisions:
             where.append("d.decision = ANY(:decisions)")

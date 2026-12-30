@@ -1,0 +1,19 @@
+# shared/config/promotion.yaml
+# Gates a candidate model must pass before `make model-promote` marks it as
+# champion in MLflow (ADR-0021). Metrics come from the validation split in the
+# `training_report.json` the fine-tuning scripts write.
+
+nlp:
+  min_validation_rows: 2000
+  min_macro_roc_auc: 0.95
+  # Tolerated loss against the current champion.
+  max_macro_roc_auc_drop: 0.005
+  # Missing one of these hurts most, so they have a floor of their own.
+  min_recall:
+    toxic: 0.60
+    threat: 0.30
+
+cv:
+  min_validation_rows: 500
+  min_macro_roc_auc: 0.95
+  max_macro_roc_auc_drop: 0.005

@@ -45,10 +45,7 @@ def policy() -> Policy:
     return Policy.model_validate(
         {
             "version": "test-1",
-            "required_workers": {
-                "text": ["nlp", "embedding"],
-                "image": ["cv"],
-            },
+            "required_workers": {"text": ["nlp", "embedding"], "image": ["cv"]},
             "result_timeout_ms": 5000,
             "thresholds": {"review": 0.35, "block": 0.75},
             "category_thresholds": {"threat": {"review": 0.25, "block": 0.6}},
@@ -356,9 +353,7 @@ async def test_stored_decisions_can_be_reproduced(h: Harness) -> None:
         ({"toxic": 0.01}, [neighbour(0.95, "block", "threat")]),
         ({"toxic": 0.2}, []),
     ]
-    for event, (scores, neighbours) in zip(
-        events[:3], inputs[:3], strict=True
-    ):
+    for event, (scores, neighbours) in zip(events[:3], inputs[:3], strict=True):
         await h.result(result_for(event, "nlp", scores=scores))
         await h.result(result_for(event, "embedding", neighbours=neighbours))
     # The last one times out without its embedding, then it arrives late.
@@ -450,8 +445,7 @@ async def test_verdicts_without_content_are_announced_without_text(
     [(_, message)] = h.broker.published
     assert message["data"]["content_type"] == "image"
     assert (
-        message["data"]["preview"] is None
-        and message["data"]["source"] is None
+        message["data"]["preview"] is None and message["data"]["source"] is None
     )
 
 
@@ -480,3 +474,30 @@ async def test_the_sweeper_announces_a_recovered_decision(h: Harness) -> None:
     h.clock.advance(timedelta(seconds=5))
     await h.engine.sweep_once()
     assert len(h.broker.published) == 1
+
+
+# -- Phase 5: PII redaction ------------------------------------------------------
+
+
+async def test_personal_data_is_masked_in_the_stored_copy_and_the_preview() -> (
+    None
+):
+    from safestream_common.fanout import InMemoryBroker
+    from safestream_common.redaction import PatternRedactor
+
+    h = Harness()
+    broker = InMemoryBroker()
+    h.engine._redactor = PatternRedactor()
+    h.engine._broker = broker
+    event = ContentEvent.new_text("his mail is ana@upct.es", source="api")
+    await h.engine.handle(event, record_of(event))
+    stored = await h.engine._content.get(event.idempotency_key)
+    assert stored is not None and stored.text == "his mail is [email]"
+    assert event.payload.text == "his mail is ana@upct.es"
+    assert h.engine.stats.redactions == {"email": 1}
+
+    await h.engine.try_decide(
+        event.idempotency_key, event.content_id, "text", force=True
+    )
+    [(_, message)] = broker.published
+    assert message["data"]["preview"] == "his mail is [email]"

@@ -87,9 +87,7 @@ def test_idempotency_key_rejects_out_of_range_versions(version: int) -> None:
 def test_idempotency_key_is_stable() -> None:
     cid = UUID("3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b")
     assert make_idempotency_key(cid, 1) == make_idempotency_key(cid, 1)
-    assert (
-        make_idempotency_key(cid) == "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b:1"
-    )
+    assert make_idempotency_key(cid) == "3f2b8c1e-9a4d-4e6b-8f0a-1c2d3e4f5a6b:1"
 
 
 def test_dlq_envelope_preserves_original_bytes() -> None:
@@ -125,9 +123,7 @@ def test_dlq_envelope_preserves_original_bytes() -> None:
     assert schema_errors("dlq_envelope", envelope.to_document()) == []
 
 
-def test_dlq_envelope_truncates_long_messages_and_handles_missing_key() -> (
-    None
-):
+def test_dlq_envelope_truncates_long_messages_and_handles_missing_key() -> None:
     envelope = DlqEnvelope.from_failed_record(
         service="cv-worker",
         consumer_group="g",
@@ -155,6 +151,4 @@ def test_strict_models_reject_python_strings_for_uuids_outside_json() -> None:
     doc = json.loads(ContentEvent.new_text("x", source="api").to_json_bytes())
     with pytest.raises(ValidationError):
         ContentEvent.model_validate(doc)
-    assert (
-        ContentEvent.model_validate_json(json.dumps(doc)).payload.text == "x"
-    )
+    assert ContentEvent.model_validate_json(json.dumps(doc)).payload.text == "x"

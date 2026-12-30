@@ -27,15 +27,20 @@ import json
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 import anyio
 from fastapi import WebSocket, WebSocketDisconnect
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, Tracer
 
 from api_gateway.auth import Principal
-from safestream_common.fanout import Broker
+from safestream_common import metrics
+from safestream_common.fanout import Broker, pop_trace
 from safestream_common.logging import get_logger
+from safestream_common.schemas import utcnow
 
 _log = get_logger(__name__)
 
@@ -67,11 +72,30 @@ class HubStats:
         }
 
 
+def message_time(message: dict[str, Any]) -> datetime | None:
+    """When the verdict or review a live message is about was made."""
+    data = message.get("data")
+    if not isinstance(data, dict):
+        return None
+    value = data.get("decided_at") or data.get("occurred_at")
+    try:
+        when = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo is not None else None
+
+
 class Hub:
     def __init__(
-        self, broker: Broker, channels: list[str], *, queue_size: int
+        self,
+        broker: Broker,
+        channels: list[str],
+        *,
+        queue_size: int,
+        tracer: Tracer | None = None,
     ) -> None:
         self._broker = broker
+        self._tracer = tracer or trace.get_tracer(__name__)
         self._channels = channels
         self._queue_size = queue_size
         self._connections: set[Connection] = set()
@@ -91,14 +115,31 @@ class Hub:
         connection = Connection(principal, asyncio.Queue(self._queue_size))
         self._connections.add(connection)
         self._per_client[principal.id] += 1
+        metrics.stream_connections(1)
         return connection
 
     def close(self, connection: Connection) -> None:
         if connection in self._connections:
             self._connections.discard(connection)
+            metrics.stream_connections(-1)
             self._per_client[connection.principal.id] -= 1
             if self._per_client[connection.principal.id] <= 0:
                 del self._per_client[connection.principal.id]
+
+    def relay(self, message: dict[str, Any]) -> None:
+        """Dispatch one Redis message, as the last span if its trace."""
+        parent = pop_trace(message)
+        kind = str(message.get("type"))
+        with self._tracer.start_as_current_span(
+            f"stream {kind} push",
+            context=parent,
+            kind=SpanKind.CONSUMER,
+            attributes={"safestream.stream.connections": self.connections},
+        ):
+            self.dispatch(message)
+        since = message_time(message)
+        if since is not None and self._connections:
+            metrics.push_latency(kind, (utcnow() - since).total_seconds())
 
     def dispatch(self, message: dict[str, Any]) -> None:
         for connection in list(self._connections):

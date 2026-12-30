@@ -34,11 +34,12 @@ from opentelemetry import trace
 from opentelemetry.trace import SpanKind, Status, StatusCode, Tracer
 from pydantic import ValidationError
 
+from safestream_common import metrics
 from safestream_common.config import ConsumerSettings, KafkaSettings
 from safestream_common.kafka import (
     HEADER_SCHEMA,
     ContractProducer,
-    sasl_options,
+    security_options,
 )
 from safestream_common.logging import get_logger
 from safestream_common.retry import RetryError, RetryPolicy, retry_async
@@ -53,9 +54,7 @@ from safestream_common.tracing import extract_kafka_context
 _log = get_logger(__name__)
 
 _ERROR_TYPE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-DLQ_PUBLISH_POLICY = RetryPolicy(
-    attempts=8, base_delay_s=0.5, max_delay_s=10.0
-)
+DLQ_PUBLISH_POLICY = RetryPolicy(attempts=8, base_delay_s=0.5, max_delay_s=10.0)
 KAFKA_TRANSIENT: tuple[type[BaseException], ...] = (
     KafkaError,
     OSError,
@@ -224,9 +223,35 @@ class ContractConsumer[C: Contract]:
             records = [r for partition in batch.values() for r in partition]
             for record in records:
                 await self.process(record)
+            self._report_lag(batch)
             if records:
                 await self._commit()
         _log.info("consumer_stopped", **self.stats.as_dict())
+
+    def _report_lag(self, batch: Mapping[TopicPartition, list[Record]]) -> None:
+        """Records still waiting on each partition this batch touched.
+
+        The broker returns the high-water mark with every fetch, so this
+        costs no extra request. Partitions are read when they deliver
+        records; one that is caught up last reported a lag of 0.
+        """
+        highwater = getattr(self._backend, "highwater", None)
+        if highwater is None:
+            return
+        for partition, records in batch.items():
+            if not records:
+                continue
+            try:
+                end = highwater(partition)
+            except Exception:  # partition revoked meanwhile
+                continue
+            if end is not None:
+                metrics.consumer_lag(
+                    partition.topic,
+                    partition.partition,
+                    self._group_id,
+                    max(end - records[-1].offset - 1, 0),
+                )
 
     async def _commit(self) -> None:
         try:
@@ -259,10 +284,7 @@ class ContractConsumer[C: Contract]:
         if headers.get(HEADER_SCHEMA, expected) != expected:
             raise _Undecodable(
                 "unexpected_schema",
-                (
-                    f"header schema={headers[HEADER_SCHEMA]!r}, "
-                    f"expected {expected!r}"
-                ),
+                f"header schema={headers[HEADER_SCHEMA]!r}, expected {expected!r}",
                 None,
             )
         if record.value is None:
@@ -283,6 +305,17 @@ class ContractConsumer[C: Contract]:
 
     async def process(self, record: Record) -> None:
         self.stats.received += 1
+        started = time.perf_counter()
+        handled = await self._process(record)
+        metrics.consumed(
+            record.topic,
+            self._group_id,
+            "handled" if handled else "dead_lettered",
+            time.perf_counter() - started,
+        )
+
+    async def _process(self, record: Record) -> bool:
+        """Handle or dead-letter one record; True when it was handled."""
         with self._tracer.start_as_current_span(
             f"{record.topic} process",
             context=extract_kafka_context(record.headers),
@@ -303,7 +336,7 @@ class ContractConsumer[C: Contract]:
                 await self._dead_letter(
                     record, exc.error_type, str(exc), 1, exc.content_id
                 )
-                return
+                return False
 
             span.set_attribute(
                 "safestream.content_id", str(getattr(event, "content_id", ""))
@@ -326,7 +359,7 @@ class ContractConsumer[C: Contract]:
                     1,
                     getattr(event, "content_id", None),
                 )
-                return
+                return False
             except RetryError as exc:
                 cause = exc.__cause__
                 message = (
@@ -340,8 +373,9 @@ class ContractConsumer[C: Contract]:
                     exc.attempts,
                     getattr(event, "content_id", None),
                 )
-                return
+                return False
             self.stats.handled += 1
+            return True
 
     async def _dead_letter(
         self,
@@ -375,11 +409,15 @@ class ContractConsumer[C: Contract]:
             sleep=self._sleep,
         )
         self.stats.dead_lettered[error_type] += 1
-        self.stats.last_error = f"{error_type}: {message[:500]}"
+        metrics.dead_lettered(record.topic, error_type)
+        self.stats.last_error = error_type
+        # Validation messages quote the rejected value, which can be somebody's
+        # text. The envelope keeps them; logs only say where to look.
+        quotes_input = error_type in ("deserialization", "schema_validation")
         _log.warning(
             "message_dead_lettered",
             error_type=error_type,
-            error=message[:500],
+            error=(f"see {self._dlq_topic}" if quotes_input else message[:500]),
             attempts=attempts,
             topic=record.topic,
             partition=record.partition,
@@ -396,7 +434,6 @@ def create_kafka_consumer(
         *topics,
         bootstrap_servers=kafka.bootstrap_servers,
         client_id=kafka.client_id,
-        security_protocol=kafka.security_protocol,
         request_timeout_ms=kafka.request_timeout_ms,
         group_id=consumer.group_id,
         enable_auto_commit=False,
@@ -405,5 +442,5 @@ def create_kafka_consumer(
         max_poll_interval_ms=consumer.max_poll_interval_ms,
         session_timeout_ms=consumer.session_timeout_ms,
         heartbeat_interval_ms=consumer.heartbeat_interval_ms,
-        **sasl_options(kafka),
+        **security_options(kafka),
     )

@@ -136,9 +136,7 @@ def build_tiny_image_model(out_dir: Path, *, seed: int = 0) -> Path:
         label2id={label: i for i, label in enumerate(labels)},
     )
     ViTForImageClassification(config).save_pretrained(out_dir)
-    ViTImageProcessor(size={"height": 32, "width": 32}).save_pretrained(
-        out_dir
-    )
+    ViTImageProcessor(size={"height": 32, "width": 32}).save_pretrained(out_dir)
     make_world_readable(out_dir)
     return out_dir
 

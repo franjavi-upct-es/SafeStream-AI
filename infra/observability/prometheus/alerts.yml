@@ -1,0 +1,81 @@
+# infra/observability/prometheus/alerts.yml
+# Conditions somebody should act on. They show in Prometheus and on the
+# "Pipeline" dashboard; routing them (Alertmanager, e-mail) is left to the
+# deployment.
+
+groups:
+  - name: pipeline
+    rules:
+      - alert: TextDecisionsAreSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (
+            rate(safestream_decision_latency_seconds_bucket{content_type="text"}[5m]))) > 0.8
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Text p95 from event to decision is above its 800 ms target.
+
+      - alert: ImageDecisionsAreSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (
+            rate(safestream_decision_latency_seconds_bucket{content_type="image"}[5m]))) > 1.5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Image p95 from event to decision is above its 1500 ms target.
+
+      - alert: ConsumerIsFallingBehind
+        expr: sum by (group, topic) (safestream_kafka_consumer_lag) > 500
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.group }} has over 500 records waiting on {{ $labels.topic }}."
+
+      - alert: MessagesAreDeadLettered
+        # The second half catches the first failure ever: increase() needs two
+        # samples of a series, and an error's series starts with the error.
+        expr: |
+          sum by (topic, error_type) (
+            increase(safestream_kafka_dead_lettered_total[10m]) > 0
+            or (safestream_kafka_dead_lettered_total
+                  unless safestream_kafka_dead_lettered_total offset 10m))
+        labels: { severity: warning }
+        annotations:
+          summary: "Records from {{ $labels.topic }} went to the DLQ ({{ $labels.error_type }})."
+
+      - alert: DecisionsLackModelResults
+        expr: |
+          sum(rate(safestream_decisions_total{reason="incomplete_results"}[5m]))
+            / sum(rate(safestream_decisions_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: Over 5% of verdicts were made without every model's result.
+
+      - alert: ServiceStoppedReporting
+        expr: |
+          max_over_time(safestream_kafka_published_total[1h])
+            unless on (job) safestream_kafka_published_total
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} was publishing events within the last hour and no longer reports."
+
+  - name: models
+    rules:
+      - alert: ModelNeedsRetraining
+        expr: safestream_model_recommendation == 2
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.worker }} model {{ $labels.version }} drifted or performs below its floor."
+
+  - name: privacy
+    rules:
+      - alert: RetentionIsNotRunning
+        expr: |
+          absent(safestream_retention_purged_total)
+            and on () count(safestream_kafka_published_total) > 0
+        for: 2h
+        labels: { severity: critical }
+        annotations:
+          summary: mlops-worker has not applied the retention policy for two hours.

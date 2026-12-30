@@ -3,17 +3,18 @@
 
     GET  /healthz /readyz /status          probes (readiness: database, Kafka)
     GET  /v1/me                            who am I (any key)
-    POST /v1/ingest                        text into content.raw       (ingest)
-    POST /v1/ingest/image                  image into raw-media        (ingest)
-    GET  /v1/decisions/{content_id}        latest decision + review    (read)
-    GET  /v1/queue                         triage queue, keyset pages  (read)
-    GET  /v1/explanations/{decision_id}    word highlighting           (read)
+    POST /v1/ingest                        text into content.raw      (ingest)
+    POST /v1/ingest/image                  image into raw-media       (ingest)
+    GET  /v1/decisions/{content_id}        latest decision + review   (read)
+    GET  /v1/queue                         triage queue, keyset pages (read)
+    GET  /v1/explanations/{decision_id}    word highlighting          (read)
     GET  /v1/media/{decision_id}           the image behind a decision (read)
-    GET  /v1/search?q=                     semantic search             (read)
-    GET  /v1/metrics/summary               MLOps summary               (read)
-    POST /v1/reviews                       confirm/overturn/escalate   (audit)
-    GET  /v1/reviews?decision_event_id=    review history              (audit)
-    WS   /ws/stream                        live decisions and reviews  (read)
+    GET  /v1/search?q=                     semantic search            (read)
+    GET  /v1/metrics/summary               MLOps summary              (read)
+    GET  /v1/models                        drift, quality, lineage    (read)
+    POST /v1/reviews                       confirm/overturn/escalate  (audit)
+    GET  /v1/reviews?decision_event_id=    review history             (audit)
+    WS   /ws/stream                        live decisions and reviews (read)
 
 Every authenticated call counts against the client's per-minute limit in
 Redis; responses carry `X-RateLimit-*` headers and a 429 has `Retry-After`.
@@ -42,11 +43,7 @@ from fastapi import (
     status,
 )
 from fastapi.security import APIKeyHeader
-from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.trace import SpanKind, Status, StatusCode
-from starlette.types import ASGIApp, Receive, Send
-from starlette.types import Scope as AsgiScope
 
 from api_gateway import ratelimit
 from api_gateway.auth import Authenticator, Principal, Scope
@@ -77,9 +74,11 @@ from api_gateway.models import (
 from api_gateway.reviews import check_review
 from api_gateway.services import Services, build_services
 from api_gateway.stream import Hub, StreamPolicy, serve
+from safestream_common import metrics
 from safestream_common.fanout import DECISIONS, REVIEWS, review_message
 from safestream_common.health import ReadinessCheck, build_health_router
-from safestream_common.logging import configure_logging, get_logger
+from safestream_common.http import NATIVE_TELEMETRY_OFF, TelemetryMiddleware
+from safestream_common.logging import get_logger
 from safestream_common.schemas import (
     AuditEvent,
     ContentEvent,
@@ -87,7 +86,7 @@ from safestream_common.schemas import (
     Reviewer,
     utcnow,
 )
-from safestream_common.tracing import configure_tracing
+from safestream_common.telemetry import configure_telemetry
 from safestream_db.audit import (
     REVIEW_STATES,
     QueueFilter,
@@ -99,47 +98,6 @@ from safestream_db.audit import (
 
 _log = get_logger(__name__)
 ServicesFactory = Callable[[AppSettings, Any], Awaitable[Services]]
-
-
-class TracingMiddleware:
-    """One server span per HTTP request: method, route template, status."""
-
-    def __init__(self, app: ASGIApp, tracer_name: str) -> None:
-        self._app = app
-        self._tracer_name = tracer_name
-
-    async def __call__(
-        self,
-        scope: AsgiScope,
-        receive: Receive,
-        send: Send,
-    ) -> None:
-        if scope["type"] != "http":
-            await self._app(scope, receive, send)
-            return
-        tracer = trace.get_tracer(self._tracer_name)
-        status_code = 500
-
-        async def capture(message: Any) -> None:
-            nonlocal status_code
-            if message["type"] == "http.response.start":
-                status_code = message["status"]
-            await send(message)
-
-        with tracer.start_as_current_span(
-            f"{scope['method']} {scope['path']}", kind=SpanKind.SERVER
-        ) as span:
-            try:
-                await self._app(scope, receive, capture)
-            finally:
-                route = scope.get("route")
-                template = getattr(route, "path", scope["path"])
-                span.update_name(f"{scope['method']} {template}")
-                span.set_attribute("http.request.method", scope["method"])
-                span.set_attribute("http.route", template)
-                span.set_attribute("http.response.status_code", status_code)
-                if status_code >= 500:
-                    span.set_status(Status(StatusCode.ERROR))
 
 
 def create_app(
@@ -158,14 +116,16 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         service = settings.service
-        configure_logging(service.service_name, service.log_level)
-        provider = tracer_provider or configure_tracing(service)
-        tracer = provider.get_tracer(service.service_name)
+        telemetry = configure_telemetry(
+            service, tracer_provider=tracer_provider
+        )
+        tracer = telemetry.tracer_provider.get_tracer(service.service_name)
         services = await services_factory(settings, tracer)
         hub = Hub(
             services.broker,
             [decisions_channel, reviews_channel],
             queue_size=g.ws_queue_size,
+            tracer=tracer,
         )
         stop = asyncio.Event()
         hub_task = asyncio.create_task(hub.run(stop))
@@ -190,8 +150,8 @@ def create_app(
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await hub_task
             await services.close()
-            provider.shutdown()
             _log.info("gateway_stopped")
+            telemetry.shutdown()
 
     app = FastAPI(
         title="SafeStream AI API",
@@ -199,9 +159,12 @@ def create_app(
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
+        telemetry=NATIVE_TELEMETRY_OFF,
     )
     app.add_middleware(
-        TracingMiddleware, tracer_name=settings.service.service_name
+        TelemetryMiddleware,
+        tracer_name=settings.service.service_name,
+        trust_parent=False,  # public edge: every request starts a trace here
     )
     app.include_router(build_health_router(checks))
     api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
@@ -216,6 +179,8 @@ def create_app(
         verdict = await svc(request).limiter.hit(
             str(principal.id), principal.rate_limit_per_minute
         )
+        if not verdict.allowed:
+            metrics.rate_limited("unavailable" if verdict.degraded else "limit")
         if verdict.degraded and not verdict.allowed:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "rate limiter unavailable"
@@ -294,8 +259,7 @@ def create_app(
     # -- ingestion ------------------------------------------------------------
 
     async def publish_content(
-        request: Request,
-        event: ContentEvent,
+        request: Request, event: ContentEvent
     ) -> Accepted:
         try:
             await svc(request).producer.publish(topics.raw, event)
@@ -583,11 +547,16 @@ def create_app(
                 "could not record the review",
             ) from exc
         if created:
+            metrics.review(
+                review.action, principal.role, view.decision.decision
+            )
             try:
                 await services.broker.publish(
                     reviews_channel, review_message(stored.event)
                 )
+                metrics.fanout("reviews", ok=True)
             except Exception:
+                metrics.fanout("reviews", ok=False)
                 _log.warning("review_fanout_failed", exc_info=True)
             _log.info(
                 "review_recorded",
@@ -687,6 +656,14 @@ def create_app(
     ) -> dict[str, Any]:
         return await svc(request).metrics(window_minutes)
 
+    @app.get("/v1/models", tags=["metrics"])
+    async def model_reports(
+        request: Request,
+        principal: Reader,
+        window_minutes: Annotated[int, Query(ge=1, le=30 * 24 * 60)] = 1440,
+    ) -> dict[str, Any]:
+        return await svc(request).models(window_minutes)
+
     # -- live stream ----------------------------------------------------------
 
     stream_policy = StreamPolicy(
@@ -702,8 +679,7 @@ def create_app(
 
         async def admit_ws(principal: Principal) -> bool:
             verdict = await state.services.limiter.hit(
-                str(principal.id),
-                principal.rate_limit_per_minute,
+                str(principal.id), principal.rate_limit_per_minute
             )
             return bool(verdict.allowed)
 
@@ -727,8 +703,7 @@ def _conflict(view: Any) -> HTTPException:
     return HTTPException(
         status.HTTP_409_CONFLICT,
         {
-            "message": "the decision changed since you loaded it; "
-            "review it again",
+            "message": "the decision changed since you loaded it; review it again",
             "decision": decision_out(view).model_dump(mode="json"),
         },
     )

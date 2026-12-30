@@ -66,9 +66,7 @@ def settings(policy_path: Path = REPO_POLICY) -> AppSettings:
         kafka=KafkaSettings(
             bootstrap_servers="unused:9092", client_id="decision-engine"
         ),
-        consumer=ConsumerSettings(
-            group_id="decision-engine", retry_attempts=1
-        ),
+        consumer=ConsumerSettings(group_id="decision-engine", retry_attempts=1),
         database=DatabaseSettings(
             host="unused",
             port=5432,
@@ -182,10 +180,7 @@ def test_engine_joins_topics_registers_policy_and_dead_letters_garbage() -> (
     with TestClient(app) as client:
         wait_until(
             lambda: (
-                client.get("/status")
-                .json()
-                .get("consumer", {})
-                .get("received")
+                client.get("/status").json().get("consumer", {}).get("received")
                 == 6
             )
         )
@@ -218,8 +213,7 @@ def test_engine_joins_topics_registers_policy_and_dead_letters_garbage() -> (
     announced = {m["data"]["content_id"]: m for _, m in broker.published}
     assert set(announced) == {str(text.content_id), str(image.content_id)}
     assert (
-        announced[str(text.content_id)]["data"]["preview"]
-        == "you are an idiot"
+        announced[str(text.content_id)]["data"]["preview"] == "you are an idiot"
     )
     assert announced[str(image.content_id)]["data"]["content_type"] == "image"
     assert {c for c, _ in broker.published} == {"safestream:decisions"}

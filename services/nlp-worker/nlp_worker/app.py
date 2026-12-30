@@ -29,6 +29,7 @@ from safestream_common.worker_app import (
     create_worker_app,
     inference_runtime,
 )
+from safestream_db.mlops import model_registration
 from safestream_db.results import PostgresResultRepository, create_engine
 from safestream_ml.config import ModelSpec, load_models_config
 from safestream_ml.inference.nlp_predictor import TextClassifier
@@ -69,9 +70,7 @@ def create_app(
     exit_on_crash: bool = False,
 ) -> FastAPI:
     """Production passes only settings; tests inject the I/O edges."""
-    spec = load_models_config(settings.worker.models_config_path).require(
-        "nlp"
-    )
+    spec = load_models_config(settings.worker.models_config_path).require("nlp")
     model = ModelRef(name=spec.name, version=spec.model_version)
     w = settings.worker
     loaded: dict[str, TextClassifier] = {}
@@ -98,6 +97,8 @@ def create_app(
             if engine is not None:
                 await engine.dispose()
 
+        register = model_registration(engine, "nlp", spec)
+
         async def load_model() -> Predict:
             classifier = await load(spec)
             loaded["classifier"] = classifier
@@ -119,6 +120,7 @@ def create_app(
             on_close=close_engine,
             producer_backend=producer_backend,
             consumer_backend=consumer_backend,
+            register=register,
         )
 
     app = create_worker_app(

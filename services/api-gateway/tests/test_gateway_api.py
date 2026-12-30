@@ -112,8 +112,7 @@ def test_probes_and_identity(api: Api, keys: dict[str, str]) -> None:
     assert me.headers["X-RateLimit-Limit"] == "1000"
     status = api.client.get("/status").json()
     assert (
-        status["phase"] == "serving"
-        and status["dependencies"]["redis"] is True
+        status["phase"] == "serving" and status["dependencies"]["redis"] is True
     )
 
 
@@ -130,13 +129,9 @@ def test_database_outage_makes_the_gateway_unready(api: Api) -> None:
         ("/v1/queue", "get", "ingest", 403),
         ("/v1/ingest", "post", "reader", 403),
         ("/v1/reviews", "post", "reader", 403),
-        (
-            "/v1/reviews?decision_event_id=" + str(uuid4()),
-            "get",
-            "reader",
-            403,
-        ),
+        ("/v1/reviews?decision_event_id=" + str(uuid4()), "get", "reader", 403),
         ("/v1/metrics/summary", "get", "ingest", 403),
+        ("/v1/models", "get", "ingest", 403),
     ],
 )
 def test_scopes_are_enforced(
@@ -245,9 +240,7 @@ def test_image_ingestion_stores_the_upload_and_publishes(
 
 def test_bad_images_are_rejected(api: Api, keys: dict[str, str]) -> None:
     svg = api.post(
-        "/v1/ingest/image",
-        keys["ingest"],
-        files={"file": ("x.svg", b"<svg/>")},
+        "/v1/ingest/image", keys["ingest"], files={"file": ("x.svg", b"<svg/>")}
     )
     big = api.post(
         "/v1/ingest/image",
@@ -459,9 +452,7 @@ def test_reviews_on_a_stale_view_conflict(
     assert len(api.h.backend.on("content.audit")) == 2
 
 
-def test_a_retried_review_is_idempotent(
-    api: Api, keys: dict[str, str]
-) -> None:
+def test_a_retried_review_is_idempotent(api: Api, keys: dict[str, str]) -> None:
     d = make_decision("allow", category=None)
     api.h.audit.add_decision(d)
     rid = str(uuid4())
@@ -640,9 +631,7 @@ def test_search_ranks_and_filters_by_model_version(
     filtered = api.get(
         "/v1/search", keys["reader"], params={"q": "threat", "source": "api"}
     ).json()
-    assert [r["content_id"] for r in filtered["results"]] == [
-        str(b.content_id)
-    ]
+    assert [r["content_id"] for r in filtered["results"]] == [str(b.content_id)]
     for bad in (
         {},
         {"q": " "},
@@ -651,8 +640,7 @@ def test_search_ranks_and_filters_by_model_version(
         {"q": "x", "decision": "maybe"},
     ):
         assert (
-            api.get("/v1/search", keys["reader"], params=bad).status_code
-            == 422
+            api.get("/v1/search", keys["reader"], params=bad).status_code == 422
         )
     api.h.embedder.down = True
     assert (

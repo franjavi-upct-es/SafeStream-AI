@@ -1,6 +1,6 @@
 # services/api-gateway/pyproject.toml
-# api-gateway: the public HTTP API. Phase 3 serves semantic search; ingestion,
-# decision lookup, Redis rate limiting and WebSockets follow in Phase 4.
+# api-gateway: the public HTTP API and live stream (ADR-0016, ADR-0017):
+# ingestion, decisions, the triage queue, reviews, search, WebSocket.
 
 [project]
 name = "safestream-api-gateway"

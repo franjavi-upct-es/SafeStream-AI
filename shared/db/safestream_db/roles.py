@@ -1,42 +1,109 @@
 # shared/db/safestream_db/roles.py
-"""The least-privilege application role.
+"""One least-privilege PostgreSQL role per service (ADR-0022).
 
-Services connect as this role, never as the database owner. It may read and
-insert pipeline rows but never update, delete or alter them, so results,
-decisions, policies, content and reviews stay immutable and auditable. The
-exceptions are the decision engine's working table, `pending_decisions`,
-and revoking an API client (`UPDATE (revoked_at)` on `api_clients`).
-`safestream-db migrate` keeps the role in sync on every run.
+Services never connect as the database owner, and never as each other. Each
+role may touch only the tables in its row below, so the rules of the
+architecture hold even if a service is compromised or has a bug:
+
+* only decision-engine can write `decisions` (rule 4);
+* only api-gateway can write reviews and API clients;
+* only mlops-worker can read ground truth, and it cannot read content text;
+* nobody can update or delete results, verdicts, content or reviews. The
+  exceptions are the engine's working table (`pending_decisions`) and
+  revoking an API client (`api_clients.revoked_at`).
+
+`safestream-db migrate` converges the roles on every run: a privilege removed
+here is revoked from the database.
 """
+
+from dataclasses import dataclass, field
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from safestream_db.settings import AppRoleSettings
+READ = ("SELECT",)
+APPEND = ("SELECT", "INSERT")
+WORK = ("SELECT", "INSERT", "UPDATE", "DELETE")
 
-# table -> privileges granted to the application role
-APP_PRIVILEGES: dict[str, tuple[str, ...]] = {
-    "model_results": ("SELECT", "INSERT"),
-    "policy_versions": ("SELECT", "INSERT"),
-    "decisions": ("SELECT", "INSERT"),
-    "pending_decisions": ("SELECT", "INSERT", "UPDATE", "DELETE"),
-    "content_events": ("SELECT", "INSERT"),
-    "api_clients": ("SELECT", "INSERT"),
-    "audit_reviews": ("SELECT", "INSERT"),
+
+@dataclass(frozen=True, slots=True)
+class Grants:
+    tables: dict[str, tuple[str, ...]]
+    # table -> {privilege: columns}, for access narrower than the table
+    columns: dict[str, dict[str, tuple[str, ...]]] = field(default_factory=dict)
+    functions: tuple[str, ...] = ()
+
+
+# service -> what its role may do. The role is `safestream_<service>`.
+SERVICE_GRANTS: dict[str, Grants] = {
+    "nlp_worker": Grants({"model_results": APPEND, "model_versions": APPEND}),
+    "cv_worker": Grants({"model_results": APPEND, "model_versions": APPEND}),
+    "embedding_worker": Grants(
+        {
+            "model_results": APPEND,
+            "model_versions": APPEND,
+            "decisions": READ,
+        },
+        # Outcomes only: not who reviewed, nor what they wrote.
+        columns={
+            "audit_reviews": {
+                "SELECT": (
+                    "event_id",
+                    "decision_event_id",
+                    "action",
+                    "final_decision",
+                    "created_at",
+                )
+            }
+        },
+    ),
+    "decision_engine": Grants(
+        {
+            "model_results": READ,
+            "policy_versions": APPEND,
+            "decisions": APPEND,
+            "pending_decisions": WORK,
+            "content_events": APPEND,
+        }
+    ),
+    "api_gateway": Grants(
+        {
+            "model_results": READ,
+            "model_versions": READ,
+            "model_reports": READ,
+            "decisions": READ,
+            "content_events": READ,
+            "audit_reviews": APPEND,
+            "api_clients": APPEND,
+        },
+        columns={"api_clients": {"UPDATE": ("revoked_at",)}},
+    ),
+    "mlops_worker": Grants(
+        {
+            "ground_truth": APPEND,
+            "drift_baselines": APPEND,
+            "model_reports": APPEND,
+            "model_results": READ,
+            "model_versions": READ,
+            "decisions": READ,
+            "policy_versions": READ,
+            "retention_runs": READ,
+        },
+        # Not `text` or `media_ref`: monitoring needs no content.
+        columns={
+            "content_events": {
+                "SELECT": ("idempotency_key", "content_type", "text_length")
+            }
+        },
+        functions=("purge_expired()",),
+    ),
 }
-# table -> {privilege: columns}: column-level grants on top of the above.
-APP_COLUMN_PRIVILEGES: dict[str, dict[str, tuple[str, ...]]] = {
-    "api_clients": {"UPDATE": ("revoked_at",)},
-}
-TABLE_PRIVILEGES = (
-    "SELECT",
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "TRUNCATE",
-    "REFERENCES",
-    "TRIGGER",
-)
+# The single role Phases 2-4 shared. Existing databases still have it.
+LEGACY_ROLE = "safestream_app"
+
+
+def role_name(service: str) -> str:
+    return f"safestream_{service}"
 
 
 async def _quote_ident(conn: AsyncConnection, name: str) -> str:
@@ -46,64 +113,86 @@ async def _quote_ident(conn: AsyncConnection, name: str) -> str:
     return str(quoted)
 
 
-async def ensure_app_role(
-    conn: AsyncConnection, role: AppRoleSettings, database: str
-) -> bool:
-    """Create or update the role. Returns True when it was created.
+async def _role_exists(conn: AsyncConnection, name: str) -> bool:
+    return bool(
+        await conn.scalar(
+            text("SELECT 1 FROM pg_roles WHERE rolname = :name"),
+            {"name": name},
+        )
+    )
+
+
+async def ensure_role(conn: AsyncConnection, name: str, password: str) -> bool:
+    """Create or update a login role. Returns True when it was created.
 
     Role DDL cannot take bind parameters, so identifiers and the password are
     quoted by the server (`quote_ident` / `quote_literal`), never by string
     formatting of user input.
     """
-    ident = await _quote_ident(conn, role.app_user)
-    password = await conn.scalar(
-        text("SELECT quote_literal(:pw)"),
-        {"pw": role.app_password.get_secret_value()},
+    ident = await _quote_ident(conn, name)
+    secret = await conn.scalar(
+        text("SELECT quote_literal(:pw)"), {"pw": password}
     )
-    exists = await conn.scalar(
-        text("SELECT 1 FROM pg_roles WHERE rolname = :name"),
-        {"name": role.app_user},
-    )
-    if exists:
+    if await _role_exists(conn, name):
         await conn.execute(
-            text(f"ALTER ROLE {ident} WITH LOGIN PASSWORD {password}")
+            text(f"ALTER ROLE {ident} WITH LOGIN PASSWORD {secret}")
         )
-    else:
+        return False
+    await conn.execute(
+        text(
+            f"CREATE ROLE {ident} WITH LOGIN NOSUPERUSER NOCREATEDB "
+            f"NOCREATEROLE NOREPLICATION PASSWORD {secret}"
+        )
+    )
+    return True
+
+
+async def grant(
+    conn: AsyncConnection, name: str, grants: Grants, database: str
+) -> None:
+    """Make the role's privileges exactly `grants`."""
+    ident = await _quote_ident(conn, name)
+    db_ident = await _quote_ident(conn, database)
+    await _revoke_everything(conn, ident)
+    await conn.execute(text(f"GRANT CONNECT ON DATABASE {db_ident} TO {ident}"))
+    await conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {ident}"))
+    for table, privileges in grants.tables.items():
         await conn.execute(
             text(
-                f"CREATE ROLE {ident} WITH LOGIN NOSUPERUSER NOCREATEDB "
-                f"NOCREATEROLE NOREPLICATION PASSWORD {password}"
+                f"GRANT {', '.join(privileges)} ON "
+                f"{await _quote_ident(conn, table)} TO {ident}"
             )
         )
-    db_ident = await _quote_ident(conn, database)
-    await conn.execute(
-        text(f"GRANT CONNECT ON DATABASE {db_ident} TO {ident}")
-    )
-    await conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {ident}"))
-    return not exists
-
-
-async def grant_table_privileges(
-    conn: AsyncConnection, role_name: str
-) -> None:
-    ident = await _quote_ident(conn, role_name)
-    for table, privileges in APP_PRIVILEGES.items():
-        table_ident = await _quote_ident(conn, table)
-        revoked = [p for p in TABLE_PRIVILEGES if p not in privileges]
-        await conn.execute(
-            text(f"REVOKE {', '.join(revoked)} ON {table_ident} FROM {ident}")
-        )
-        # Revoking a table privilege also drops column grants of that kind,
-        # so stale column grants never survive a run.
-        await conn.execute(
-            text(f"GRANT {', '.join(privileges)} ON {table_ident} TO {ident}")
-        )
-        for privilege, columns in APP_COLUMN_PRIVILEGES.get(table, {}).items():
-            assert privilege in TABLE_PRIVILEGES
-            column_idents = [await _quote_ident(conn, c) for c in columns]
+    for table, by_privilege in grants.columns.items():
+        for privilege, columns in by_privilege.items():
+            idents = [await _quote_ident(conn, c) for c in columns]
             await conn.execute(
                 text(
-                    f"GRANT {privilege} ({', '.join(column_idents)}) "
-                    f"ON {table_ident} TO {ident}"
+                    f"GRANT {privilege} ({', '.join(idents)}) ON "
+                    f"{await _quote_ident(conn, table)} TO {ident}"
                 )
             )
+    for function in grants.functions:
+        await conn.execute(
+            text(f"GRANT EXECUTE ON FUNCTION {function} TO {ident}")
+        )
+
+
+async def _revoke_everything(conn: AsyncConnection, ident: str) -> None:
+    # Revoking a table privilege also drops column grants of that kind. All of
+    # it happens in the migration's transaction, so a running service never
+    # sees the gap.
+    for kind in ("TABLES", "SEQUENCES", "FUNCTIONS"):
+        await conn.execute(
+            text(f"REVOKE ALL ON ALL {kind} IN SCHEMA public FROM {ident}")
+        )
+
+
+async def retire_legacy_role(conn: AsyncConnection) -> bool:
+    """Lock out the role every service used to share, when it exists."""
+    if not await _role_exists(conn, LEGACY_ROLE):
+        return False
+    ident = await _quote_ident(conn, LEGACY_ROLE)
+    await _revoke_everything(conn, ident)
+    await conn.execute(text(f"ALTER ROLE {ident} WITH NOLOGIN"))
+    return True

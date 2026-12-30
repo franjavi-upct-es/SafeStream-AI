@@ -104,13 +104,9 @@ class InMemoryResultLookup:
         self.rows: dict[str, dict[Worker, ModelResult]] = {}
 
     def add(self, result: ModelResult) -> None:
-        self.rows.setdefault(result.idempotency_key, {})[result.worker] = (
-            result
-        )
+        self.rows.setdefault(result.idempotency_key, {})[result.worker] = result
 
-    async def find_all(
-        self, idempotency_key: str
-    ) -> dict[Worker, ModelResult]:
+    async def find_all(self, idempotency_key: str) -> dict[Worker, ModelResult]:
         return dict(self.rows.get(idempotency_key, {}))
 
 
@@ -140,9 +136,7 @@ class InMemoryContentStore:
     async def save(self, event: ContentEvent) -> bool:
         if event.idempotency_key in self.rows:
             return False
-        self.rows[event.idempotency_key] = row_to_content(
-            content_to_row(event)
-        )
+        self.rows[event.idempotency_key] = row_to_content(content_to_row(event))
         return True
 
     async def get(self, idempotency_key: str) -> StoredContent | None:

@@ -5,22 +5,25 @@ through a Kafka-compatible event backbone into specialised inference workers; a
 single decision engine turns their results into auditable verdicts that human
 reviewers can inspect, search semantically and correct.
 
-> **Status: v2 rebuild — Phase 4 (API, live stream and audit UI) complete.**
+> **Status: v2 rebuild — Phase 5 (MLOps, observability and security) complete.**
 > Content flows from the producer or the API through the NLP, CV and embedding
 > workers to one reproducible verdict per item. Reviewers see verdicts arrive
 > live in the triage UI, confirm, overturn or escalate them from the keyboard,
-> and search moderated text semantically. Observability, MLflow and security
-> hardening arrive in Phase 5. The v1 implementation was retired (ADR-0007) and
-> remains in git history. See [ROADMAP.md](ROADMAP.md).
+> and search moderated text semantically. Every item can be followed across
+> services in Grafana, models are watched for drift, and each service holds only
+> the permissions it needs. Load testing and the release candidate are Phase 6.
+> The v1 implementation was retired (ADR-0007) and remains in git history. See
+> [ROADMAP.md](ROADMAP.md).
 
 ## Documentation
 
-| Document                                     | What it covers                                          |
-| -------------------------------------------- | ------------------------------------------------------- |
-| [ARCHITECTURE.md](ARCHITECTURE.md)           | Services, event contracts, storage, APIs, observability |
-| [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md) | Repository layout and conventions                       |
-| [ROADMAP.md](ROADMAP.md)                     | Phased delivery plan and current progress               |
-| [docs/adr/](docs/adr/README.md)              | Architecture decision records                           |
+| Document                                                 | What it covers                                          |
+| -------------------------------------------------------- | ------------------------------------------------------- |
+| [ARCHITECTURE.md](ARCHITECTURE.md)                       | Services, event contracts, storage, APIs, observability |
+| [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md)             | Repository layout and conventions                       |
+| [ROADMAP.md](ROADMAP.md)                                 | Phased delivery plan and current progress               |
+| [docs/adr/](docs/adr/README.md)                          | Architecture decision records                           |
+| [docs/security-checklist.md](docs/security-checklist.md) | Security controls, how each is verified, what is open   |
 
 ## What exists today
 
@@ -48,8 +51,13 @@ reviewers can inspect, search semantically and correct.
   roles live in PostgreSQL; Redis enforces per-client rate limits.
 - **`ui`** — React triage, search and MLOps views served by nginx on the same
   origin as the API. Keyboard-first: `?` lists the shortcuts.
-- **Model code** — `ml/`: predictors, fine-tuning scripts (DistilBERT, ViT) and
-  metrics.
+- **`mlops-worker`** — stores reference labels, checks every served model for
+  drift and quality, recommends retraining with its reasons, and applies the
+  retention policy.
+- **Observability** — an OpenTelemetry Collector feeding Tempo, Prometheus and
+  Loki, with Grafana dashboards and alerts; MLflow as model registry.
+- **Model code** — `ml/`: predictors, fine-tuning scripts (DistilBERT, ViT),
+  evaluation, drift and the registry client.
 - **Event contracts** — `shared/schemas/`: JSON Schemas (draft 2020-12) for
   every topic, with valid and invalid examples.
 - **`safestream-common`** — `shared/python/`: the library every Python service
@@ -73,6 +81,7 @@ make up                  # build and start core + ml (first run compiles MinIO a
                          # downloads ~900 MB of model weights into a volume)
 make health              # every service healthy, init jobs exited 0
 make api-key NAME=ui-me SCOPES=read+audit ROLE=supervisor   # prints your key once
+make observability       # optional: add Grafana, Prometheus, Loki, Tempo, MLflow
 make smoke               # integration tests against the running stack
 make latency             # p50/p95/p99 per worker and event-to-decision
 make down                # stop (add `make clean` to delete volumes)
@@ -87,9 +96,16 @@ With the default `.env`:
 | Producer status                    | `http://127.0.0.1:8101/status` (also `/healthz`, `/readyz`)                                             |
 | NLP / CV / embedding worker status | `http://127.0.0.1:8102/status`, `:8103/status`, `:8104/status`                                          |
 | Decision engine status             | `http://127.0.0.1:8105/status` (policy version and hash, counters)                                      |
-| Kafka (host)                       | `localhost:19092`                                                                                       |
+| MLOps worker status                | `http://127.0.0.1:8106/status` (last model check, last retention run)                                   |
+| Grafana                            | `http://127.0.0.1:3001` (login from `.env`); needs `make observability`                                 |
+| Prometheus / MLflow                | `http://127.0.0.1:9090`, `http://127.0.0.1:5000`; need `make observability`                             |
+| Kafka (host)                       | `localhost:19092`, SASL/SCRAM user `safestream-admin`                                                   |
 | MinIO console                      | `http://127.0.0.1:9001` (root credentials from `.env`)                                                  |
 | Redpanda Console                   | `http://127.0.0.1:8088`; start with `COMPOSE_PROFILES=dev make up`                                      |
+
+> **Upgrading from Phase 4:** copy the new `.env.example` over `.env` and run
+> `make clean` once. Redpanda reads its login settings only when it starts on an
+> empty volume, so the services cannot sign in to an old one.
 
 ### API keys and reviewer roles
 
@@ -117,6 +133,25 @@ Edit `shared/config/policies.yaml` **and bump its `version`**, then restart
 `decision-engine`. Reusing a version with different content stops the engine at
 start-up (the version and its hash are recorded in `policy_versions`).
 
+### Watching the stack
+
+`make observability` starts the whole stack with telemetry on (about 1.5 GB more
+memory). In Grafana, _SafeStream: pipeline_ shows throughput, lag, latency
+against the targets and failures; _SafeStream: models_ shows scores, drift and
+the confusion matrix. To follow one item, open a log line on the pipeline
+dashboard and click its trace.
+
+The **Models** view of the UI shows the latest check of each model, what to do
+about it and why. A new model first collects `MLOPS_BASELINE_SIZE` results
+before anything is compared.
+
+### Data retention
+
+Text and images are deleted after `RETENTION_CONTENT_DAYS` (30). Reviewer names
+and notes are erased after `RETENTION_REVIEW_DAYS` (184, six months); the
+outcome stays. Personal data such as e-mails and phone numbers is masked before
+text is stored (`ENGINE_REDACT_PII`). See ADR-0022.
+
 ### Using real datasets
 
 Datasets are mounted, never committed. Put files under `data/` (gitignored),
@@ -138,6 +173,18 @@ uv run python -m safestream_ml.training.nlp_finetune \
 # models.yaml -> nlp: { name: nlp-distilbert, uri: file:///models/nlp-distilbert,
 #                       version: ft-1, task: multi_label }
 ```
+
+To version and gate a model before serving it, use the registry (needs
+`make observability`):
+
+```bash
+make model-register WORKER=nlp DIR=data/models/nlp-distilbert   # -> version 1
+make model-promote WORKER=nlp VERSION=1      # checks shared/config/promotion.yaml
+```
+
+If every gate passes, the command prints the `models.yaml` entry to paste,
+pinned to the exact files. Nothing changes until you edit that file and restart
+the worker. A changed entry always needs a new `version`.
 
 For a quick run without downloads, `make models-tiny` writes tiny random models
 and `data/models/models.yaml`; set `MODELS_CONFIG_PATH=/models/models.yaml` in

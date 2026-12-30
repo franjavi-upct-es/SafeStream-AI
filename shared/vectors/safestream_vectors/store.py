@@ -99,7 +99,7 @@ class VectorStore:
         self._client = client
         self.collection = collection
 
-    # -- lifecycle (writer) --------------------------------------------------------------------------
+    # -- lifecycle (writer) ----------------------------------------------------------
 
     async def ensure_collection(self, dimension: int) -> bool:
         """Create the collection and its payload indexes if missing.
@@ -230,9 +230,7 @@ class VectorStore:
                     models.HasIdCondition(has_id=[str(decision.content_id)]),
                     models.FieldCondition(
                         key="idempotency_key",
-                        match=models.MatchValue(
-                            value=decision.idempotency_key
-                        ),
+                        match=models.MatchValue(value=decision.idempotency_key),
                     ),
                 ],
                 # A human review is final: a redelivered verdict never undoes it.
@@ -252,22 +250,35 @@ class VectorStore:
         `escalate` only notes the action. A no-op when the point holds
         another decision (another revision) or does not exist.
         """
-        payload: dict[str, Any] = {"review_action": review.action}
-        if review.action in ("confirm", "overturn"):
+        await self.apply_outcome(
+            content_id=review.content_id,
+            decision_event_id=review.decision_event_id,
+            action=review.action,
+            final_decision=review.final_decision,
+        )
+
+    async def apply_outcome(
+        self,
+        *,
+        content_id: UUID,
+        decision_event_id: UUID,
+        action: str,
+        final_decision: str | None,
+    ) -> None:
+        payload: dict[str, Any] = {"review_action": action}
+        if action in ("confirm", "overturn"):
             payload["reviewed"] = True
-        if review.action == "overturn":
-            payload["decision"] = review.final_decision
+        if action == "overturn":
+            payload["decision"] = final_decision
         await self._client.set_payload(
             self.collection,
             payload=payload,
             points=models.Filter(
                 must=[
-                    models.HasIdCondition(has_id=[str(review.content_id)]),
+                    models.HasIdCondition(has_id=[str(content_id)]),
                     models.FieldCondition(
                         key="decision_event_id",
-                        match=models.MatchValue(
-                            value=str(review.decision_event_id)
-                        ),
+                        match=models.MatchValue(value=str(decision_event_id)),
                     ),
                 ]
             ),
@@ -295,9 +306,7 @@ class VectorStore:
                     _same_model(model_version),
                     models.FieldCondition(
                         key="decision",
-                        match=models.MatchAny(
-                            any=[str(d) for d in SANCTIONED]
-                        ),
+                        match=models.MatchAny(any=[str(d) for d in SANCTIONED]),
                     ),
                 ],
                 must_not=[

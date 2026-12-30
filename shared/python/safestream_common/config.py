@@ -9,6 +9,7 @@ part of the contract, not of the deployment.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import Field, SecretStr, model_validator
@@ -39,6 +40,7 @@ class ServiceSettings(BaseSettings):
     # Standard OpenTelemetry variable name, so the SDK's own tooling agrees.
     otel_exporter_otlp_endpoint: str | None = None
     otel_traces_sampler_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+    otel_metric_export_interval_ms: int = Field(default=10_000, ge=1_000)
 
     @model_validator(mode="after")
     def _endpoint_required_when_enabled(self) -> Self:
@@ -65,6 +67,8 @@ class KafkaSettings(BaseSettings):
     ) = None
     sasl_username: str | None = None
     sasl_password: SecretStr | None = None
+    # CA bundle for the TSL protocols; unset = the system trust store.
+    ssl_cafile: Path | None = None
     request_timeout_ms: int = Field(default=30_000, gt=0)
 
     @model_validator(mode="after")

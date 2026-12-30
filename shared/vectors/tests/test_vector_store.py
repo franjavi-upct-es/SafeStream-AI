@@ -182,8 +182,7 @@ async def test_vectors_of_another_model_are_never_compared(
         decision=verdict(event, "block"),
     )
     assert (
-        await store.search(unit(1, 0, 0, 0), model_version=MODEL, limit=5)
-        == []
+        await store.search(unit(1, 0, 0, 0), model_version=MODEL, limit=5) == []
     )
     assert (
         await store.neighbours(

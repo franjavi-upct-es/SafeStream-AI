@@ -17,7 +17,7 @@ dependencies = [
   "opentelemetry-sdk>=1.28,<2",                    # tracer provider and span processors
   "opentelemetry-exporter-otlp-proto-grpc>=1.28,<2", # OTLP export to the Collector (ADR-0008)
   "aiokafka>=0.12,<0.13",                          # async Kafka client (ADR-0001)
-  "fastapi>=0.115,<1",                             # shared /healthz and /readyz router (rule 9)
+  "fastapi>=0.162,<1",                             # shared /healthz and /readyz router (rule 9)
 ]
 
 [project.optional-dependencies]

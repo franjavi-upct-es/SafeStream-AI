@@ -1,7 +1,7 @@
 # SafeStream AI Architecture — Next Version
 
 **Version:** v2.0-next  
-**Status:** Proposed baseline  
+**Status:** Implemented through Phase 5  
 **Scope:** Local Docker Compose development, production-ready service
 boundaries, omnichannel text/image moderation.
 
@@ -39,12 +39,15 @@ flowchart LR
   N -. query embedding / explain .-> E
   N -. explain .-> C
   N --> L[React UI behind nginx]
-  G --> M[MLOps Analytics]
-  B -. content.ground_truth .-> M
+  B -. content.ground_truth .-> M[MLOps Worker]
+  G <--> M
   O[(MinIO / S3)] --> D
   D --> O
   N --> O
 ```
+
+Every service also exports logs, metrics and traces to the OpenTelemetry
+Collector (section 9), left out of the diagram for clarity.
 
 ## 3. Recommended Component Configuration
 
@@ -95,6 +98,10 @@ flowchart LR
   results become `review_required` at the timeout (ADR-0015). Also stores each
   content revision in `content_events` for auditors and announces new verdicts
   on Redis (best effort, ADR-0017).
+- **mlops-worker:** the only consumer of `content.ground_truth`. Checks every
+  served model for drift and quality, stores `model_reports` with a
+  recommendation, and applies the retention policy (ADR-0021, ADR-0022). It
+  never publishes a verdict or changes a model.
 - **ui:** React triage, semantic search and MLOps views, served by unprivileged
   nginx that proxies `/v1` and `/ws` to the api-gateway (same origin, strict
   CSP; ADR-0019).
@@ -102,7 +109,8 @@ flowchart LR
 Every Python service builds on the shared library `safestream_common`
 (`shared/python/`): environment settings, JSON logging, OpenTelemetry setup,
 contract models, the contract-enforcing Kafka producer, the `ContractConsumer`
-(retries, DLQ, manual commits), the idempotent `InferenceHandler`, and the
+(retries, DLQ, manual commits), the idempotent `InferenceHandler`, telemetry
+(`configure_telemetry`, `metrics`), PII redaction, and the
 `/healthz`/`/readyz`/`/status` worker shell. Redis pub/sub goes through
 `safestream_common.fanout` and internal bearer tokens through
 `safestream_common.internal_auth`. Services that touch PostgreSQL use
@@ -110,10 +118,10 @@ contract models, the contract-enforcing Kafka producer, the `ContractConsumer`
 inference code lives in `safestream_ml` (`ml/`).
 
 Models are configuration, not code (ADR-0013): `shared/config/models.yaml` names
-each worker's model (Hugging Face Hub repo pinned to a commit, or a local
-fine-tuned directory), its task (multi- or single-label) and label mapping.
-Defaults: `unitary/toxic-bert` (the six Jigsaw labels),
-`Falconsai/nsfw_image_detection` (`nsfw`) and
+each worker's model (Hugging Face Hub repo pinned to a commit, MLflow registry
+version pinned by digest, or a local fine-tuned directory), its task (multi- or
+single-label) and label mapping. Defaults: `unitary/toxic-bert` (the six Jigsaw
+labels), `Falconsai/nsfw_image_detection` (`nsfw`) and
 `sentence-transformers/all-MiniLM-L6-v2` (384-d embeddings); fine-tuning scripts
 produce the DistilBERT and ViT baselines.
 
@@ -153,7 +161,7 @@ Content event shape (`content_event` 1.0):
 ```
 
 Ground-truth labels never travel in `content.raw`; they go to
-`content.ground_truth`, which only MLOps analytics consumes (ADR-0009).
+`content.ground_truth`, which only mlops-worker consumes (ADR-0009).
 
 Topics:
 
@@ -165,6 +173,19 @@ Topics:
 - `content.audit`
 - `content.dlq`
 - `content.ground_truth`
+
+Each service logs in to Kafka as its own user and may use only the topics and
+consumer groups it needs (`infra/scripts/init-acls.sh`, ADR-0022):
+
+| User                 | Reads                                               | Writes                                |
+| -------------------- | --------------------------------------------------- | ------------------------------------- |
+| `ingestion-producer` |                                                     | `content.raw`, `content.ground_truth` |
+| `nlp-worker`         | `content.raw`                                       | `content.nlp.results`, DLQ            |
+| `cv-worker`          | `content.raw`                                       | `content.cv.results`, DLQ             |
+| `embedding-worker`   | `content.raw`, `content.decisions`, `content.audit` | `content.embedding.results`, DLQ      |
+| `decision-engine`    | `content.raw`, the three results topics             | `content.decisions`, DLQ              |
+| `api-gateway`        |                                                     | `content.raw`, `content.audit`        |
+| `mlops-worker`       | `content.ground_truth`                              | DLQ                                   |
 
 Kafka message conventions:
 
@@ -226,8 +247,9 @@ The policy is configuration: `shared/config/policies.yaml`, read from
 is created by a versioned Alembic migration when its first writer lands; today
 `model_results` (Phase 2), `policy_versions`, `decisions`, `pending_decisions`
 (Phase 3) and `content_events`, `api_clients`, `audit_reviews` (Phase 4,
-migration `0003`) exist. `model_versions` arrives with the model registry in
-Phase 5.
+migration `0003`) exist. Phase 5 (migration `0004`) adds `model_versions`,
+`ground_truth`, `drift_baselines`, `model_reports`, `retention_policy` and
+`retention_runs`.
 
 `model_results`:
 
@@ -252,7 +274,8 @@ deadline; the timeout sweeper claims expired rows with `FOR UPDATE SKIP LOCKED`.
 `content_events` (one row per content revision, written by decision-engine):
 `idempotency_key` (PK), `event_id`, `content_id`, `content_type`, `source`,
 `text` or `media_ref` (exactly one, matching the type), `metadata`,
-`occurred_at`, `stored_at`. Retention is a deployment policy (ADR-0018).
+`occurred_at`, `stored_at`, `text_length` (generated). Text is stored with
+personal data masked and deleted after `RETENTION_CONTENT_DAYS` (ADR-0022).
 
 `api_clients`: `id`, `name` (unique), `key_sha256` (unique; the key itself is
 never stored), `scopes` (`ingest`, `read`, `audit`, `admin`), `role` (`viewer`,
@@ -265,13 +288,25 @@ never stored), `scopes` (`ingest`, `read`, `audit`, `admin`), `role` (`viewer`,
 `reviewer_id`, `reviewer_role`, `note`, `previous_review_id` (the review it
 follows; unique per decision, so history is linear), `occurred_at`,
 `schema_version`, `created_at`. A decision's review state and verdict in force
-are derived from its latest review and latest overturn.
+are derived from its latest review and latest overturn. After
+`RETENTION_REVIEW_DAYS` the reviewer id and note are erased and the outcome
+stays.
 
-Access: the `db-migrate` job owns the schema; services connect as a
-least-privilege application role with `SELECT`/`INSERT` only, so stored results,
-decisions, reviews and policies are immutable. The exceptions are
-`pending_decisions` (work in progress), which it may also update and delete, and
-`api_clients.revoked_at`, the only column it may update.
+`model_versions` (written by each inference worker before it consumes):
+`worker`, `name`, `version` (PK together), `uri`, `revision`, `task`, `spec`,
+`spec_sha256`, `first_served_at`. `ground_truth`: labels per content item.
+`drift_baselines`: the frozen first values per model version and feature.
+`model_reports`: one row per model version and check, with drift, confusion
+matrices, a recommendation and its reasons. `retention_policy` (one row) and
+`retention_runs` (one per run).
+
+Access: the `db-migrate` job owns the schema. Every service connects with its
+own role, `safestream_<service>`, limited to the tables it needs
+(`safestream_db/roles.py`, ADR-0022). Stored results, decisions, content,
+reviews and policies cannot be updated or deleted by any of them. The exceptions
+are `pending_decisions` (work in progress, decision-engine) and
+`api_clients.revoked_at` (api-gateway). Retention runs in `purge_expired()`,
+which mlops-worker may call but not alter.
 
 **Qdrant collection:** `moderated_content_embeddings` (cosine, one point per
 `content_id`) with payload: `content_id`, `idempotency_key`, `category`,
@@ -282,7 +317,8 @@ redelivered machine verdict no longer changes the point. The text itself is
 never stored there. embedding-worker holds the read-write key; readers use
 Qdrant's read-only key. Every query filters on `model_version`.
 
-**MinIO buckets:** `raw-media`, `quarantine`, `exports`.
+**MinIO buckets:** `raw-media` and `quarantine` (objects expire after
+`RETENTION_CONTENT_DAYS`), `exports`, and `mlflow` (model artifacts).
 
 **Redis:** per-client rate-limit counters (one-minute windows), the pub/sub
 channels `<prefix>:decisions` (decision-engine) and `<prefix>:reviews`
@@ -314,6 +350,9 @@ api-gateway (scope in brackets; `admin` implies every scope):
   and policy version, never the content (ADR-0016).
 - `GET /v1/metrics/summary?window_minutes=` [read] — verdicts, reviews and
   overturn rate, queue depth, latency per content type, models, policies.
+- `GET /v1/models?window_minutes=` [read] — the latest check of every model
+  (drift, confusion matrices, recommendation) and where each served model came
+  from (ADR-0021).
 - `WS /ws/stream` [read] — live `decision` and `review` messages. The key goes
   in the first frame, the `Origin` must be allowed, at most five connections per
   key, slow clients are closed (1013). Use `wss://` in production; the UI
@@ -322,8 +361,9 @@ api-gateway (scope in brackets; `admin` implies every scope):
   status) — on every service, including workers. The gateway's `/status` also
   reports Redis, Qdrant and the worker endpoints.
 
-`POST /v1/moderate` (synchronous moderation for B2B clients) is planned for
-Phase 5.
+There is no synchronous "moderate and wait" endpoint: clients ingest, then read
+the decision or listen to the stream. It was considered for B2B clients and
+dropped in Phase 5, since this project has none.
 
 Security:
 
@@ -342,24 +382,37 @@ Security:
   gateway.
 - The UI keeps the key in `sessionStorage`, talks to one origin and sends a
   strict CSP; images are blurred until revealed (ADR-0019).
+- Every service has its own Kafka user (SASL/SCRAM), PostgreSQL role and, where
+  it needs one, MinIO identity (ADR-0022).
+- Personal data is masked before text is stored or shown, and content and
+  reviewer identities expire (section 7).
 - Secrets via environment variables or Docker secrets; never committed.
-- Immutable audit records; retention and PII-redaction policy per deployment.
+- Immutable audit records.
+- `docs/security-checklist.md` lists each control, how it is verified, and what
+  is still open.
 
 ## 9. Observability and MLOps
 
 - OpenTelemetry traces across ingestion → inference → decision → WebSocket;
   context crosses Kafka in message headers.
 - Services export OTLP to an OpenTelemetry Collector, which routes traces to
-  Tempo, metrics to Prometheus and logs to Loki (ADR-0008).
+  Tempo, metrics to Prometheus and logs to Loki (ADR-0008, ADR-0020). Off by
+  default; `make observability` starts the stack with it on.
 - Structured JSON logs carry `service`, `trace_id` and `span_id` for
-  log-to-trace correlation.
-- Prometheus metrics: throughput, latency p50/p95/p99, DLQ count, model score
-  distribution, false-positive/negative rates.
-- Grafana dashboards: triage volume, confusion matrix, data drift, model
-  latency.
-- MLflow: model registry, training metrics, promotion gates.
-- Drift triggers: PSI/KS tests on score and feature distributions; retraining
-  recommendation when thresholds are exceeded.
+  log-to-trace correlation. Neither logs, spans nor metrics hold content.
+- Metrics are declared in `safestream_common.metrics`: throughput, consumer lag,
+  dead letters, latency, score distribution, reviews, live push, drift and
+  quality.
+- Grafana dashboards (`infra/observability/grafana/dashboards`): _Pipeline_
+  (throughput, lag, latency against the SLOs, failures) and _Models_ (score
+  distribution, drift, confusion matrix, reviewer overturns).
+- Prometheus alerts (`infra/observability/prometheus/alerts.yml`): SLO breaches,
+  lag, dead letters, missing model results, silent services, models that need
+  retraining, retention not running.
+- MLflow: model registry and promotion gates (`shared/config/promotion.yaml`).
+  Promoting never deploys; serving a version is a change to `models.yaml`.
+- Drift: PSI and KS against a frozen baseline, on scores and text length. Both
+  must agree before mlops-worker recommends anything (ADR-0021).
 
 ## 10. Local Docker Compose Baseline
 
@@ -371,27 +424,32 @@ and the inference workers.
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
 | `core`          | `redpanda`, `redpanda-init`, `postgres`, `db-migrate`, `qdrant`, `redis`, `minio`, `minio-init`, `ingestion-producer`, `decision-engine`, `api-gateway`, `ui` | Phase 1–4 |
 | `dev`           | everything in `core` plus `redpanda-console`                                                                                                                  | Phase 1   |
-| `ml`            | `nlp-worker`, `cv-worker`, `embedding-worker`; needs `core`                                                                                                   | Phase 2–3 |
-| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`                                                                                          | Phase 5   |
+| `ml`            | `nlp-worker`, `cv-worker`, `embedding-worker`, `mlops-worker`; needs `core`                                                                                   | Phase 2–5 |
+| `observability` | `otel-collector`, `tempo`, `prometheus`, `loki`, `grafana`, `mlflow`; needs `core`                                                                            | Phase 5   |
 
 Target services: `redpanda`, `postgres`, `qdrant`, `redis`, `minio`,
 `api-gateway` (which hosts the audit and WebSocket modules, ADR-0017),
 `ingestion-producer`, `nlp-worker`, `cv-worker`, `embedding-worker`,
-`decision-engine`, `ui`, and optional `otel-collector`, `prometheus`, `grafana`,
-`loki`, `tempo`, `mlflow`.
+`decision-engine`, `mlops-worker`, `ui`, and optional `otel-collector`,
+`prometheus`, `grafana`, `loki`, `tempo`, `mlflow`.
 
-All services must define health checks and resource limits. One-shot init jobs
-converge infrastructure state and are safe to re-run:
+All services must define health checks and resource limits. The Collector, Loki
+and Tempo images hold only their binary and cannot run a probe, so `make health`
+checks their readiness from the Grafana container. One-shot init jobs converge
+infrastructure state and are safe to re-run:
 
 - `redpanda-init` (`infra/scripts/init-topics.sh`): creates every topic in §5
   with partitions, replication and retention from `.env`, raises partition
   counts when configured higher, and disables broker-side topic auto-creation.
+  Then `init-acls.sh` creates one Kafka user per service with its ACLs.
 - `minio-init` (`infra/scripts/init-buckets.sh`): creates the buckets in §7 and
   least-privilege identities: `ingestion-producer` (list and put on
-  `raw-media`), `cv-worker` (list and get on `raw-media`) and `api-gateway` (get
-  on `raw-media`, put on `raw-media/api/` only).
+  `raw-media`), `cv-worker` (list and get on `raw-media`), `api-gateway` (get on
+  `raw-media`, put on `raw-media/api/` only) and `mlflow` (its own bucket). It
+  also sets the expiry of content buckets.
 - `db-migrate` (`safestream-db migrate`): applies Alembic migrations under an
-  advisory lock and maintains the application role and its grants.
+  advisory lock, converges the role and grants of every service, sets the
+  retention policy, and creates the MLflow database.
 
 Configuration rules:
 
@@ -399,8 +457,9 @@ Configuration rules:
   advertised hosts) comes from `.env`, with no fallbacks in the compose file. A
   missing variable stops Compose with an explicit error.
 - Published ports bind to `HOST_BIND_ADDRESS` (loopback by default).
-- Qdrant requires an API key and Redis a password, even locally. Qdrant also has
-  a read-only key (`QDRANT_READ_ONLY_API_KEY`) for readers.
+- Kafka requires a login (`infra/redpanda/bootstrap.yaml`), Qdrant an API key
+  and Redis a password, even locally. Qdrant also has a read-only key
+  (`QDRANT_READ_ONLY_API_KEY`) for readers.
 - Redpanda exposes an internal listener (`redpanda:9092`) for containers and an
   external one (`REDPANDA_EXTERNAL_ADVERTISED_HOST:REDPANDA_KAFKA_HOST_PORT`)
   for tools and tests on the host.
@@ -458,3 +517,10 @@ Full records live in [`docs/adr/`](docs/adr/README.md).
   ([ADR-0018](docs/adr/0018-human-review-model.md))
 - **ADR-0019 (proposed):** Same-origin React UI, keyboard-first triage,
   occlusion highlighting. ([ADR-0019](docs/adr/0019-triage-ui.md))
+- **ADR-0020 (proposed):** Telemetry leaves through one OTLP endpoint and never
+  carries content. ([ADR-0020](docs/adr/0020-telemetry-pipeline.md))
+- **ADR-0021 (proposed):** Model lineage, drift monitoring and gated promotion;
+  promoting never deploys.
+  ([ADR-0021](docs/adr/0021-model-lineage-monitoring-and-registry.md))
+- **ADR-0022 (proposed):** One identity per service, data retention and PII
+  redaction. ([ADR-0022](docs/adr/0022-least-privilege-and-data-retention.md))

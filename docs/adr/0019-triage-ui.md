@@ -1,7 +1,7 @@
 # ADR-0019: Same-origin React UI, keyboard-first triage, occlusion highlighting
 
-- **Status:** Proposed
-- **Date:** 2026-12-21
+- **Status:** Accepted (2026-12-26)
+- **Date:** 2026-11-22
 - **Related:** ADR-0013, ADR-0017, ADR-0018; ARCHITECTURE.md §4, §8; `ui/`,
   `ml/safestream_ml/inference/nlp_predictor.py` (`explain`),
   `services/nlp-worker` (`POST /v1/explain`)

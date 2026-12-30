@@ -136,9 +136,7 @@ async def collect(
     return report, timed_out
 
 
-def markdown(
-    report: list[dict[str, Any]], timed_out: int, minutes: int
-) -> str:
+def markdown(report: list[dict[str, Any]], timed_out: int, minutes: int) -> str:
     if not report:
         return f"No results in the last {minutes} minutes."
     lines = [

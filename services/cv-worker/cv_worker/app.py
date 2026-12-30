@@ -24,6 +24,7 @@ from safestream_common.worker_app import (
     create_worker_app,
     inference_runtime,
 )
+from safestream_db.mlops import model_registration
 from safestream_db.results import PostgresResultRepository, create_engine
 from safestream_ml.config import ModelSpec, load_models_config
 
@@ -96,6 +97,7 @@ def create_app(
             on_close=close_engine,
             producer_backend=producer_backend,
             consumer_backend=consumer_backend,
+            register=model_registration(engine, "cv", spec),
         )
 
     return create_worker_app(

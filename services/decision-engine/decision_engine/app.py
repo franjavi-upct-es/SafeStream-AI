@@ -34,6 +34,7 @@ from safestream_common.kafka import (
     create_kafka_producer,
 )
 from safestream_common.logging import get_logger
+from safestream_common.redaction import PatternRedactor
 from safestream_common.retry import retry_async
 from safestream_common.schemas import ContentEvent, Contract, ModelResult
 from safestream_common.worker_app import (
@@ -123,6 +124,9 @@ def create_app(
         engine = DecisionEngine(
             policy=policy,
             content=store.content,
+            redactor=(
+                PatternRedactor() if settings.engine.redact_pii else None
+            ),
             broker=fanout,
             decisions_channel=channel,
             decisions=store.decisions,

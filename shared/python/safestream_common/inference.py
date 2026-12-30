@@ -27,6 +27,7 @@ from opentelemetry import trace
 from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 
+from safestream_common import metrics
 from safestream_common.config import TopicSettings
 from safestream_common.consumer import PermanentError, Record
 from safestream_common.kafka import ContractProducer
@@ -184,6 +185,13 @@ class InferenceHandler:
         if created:
             self.stats.processed += 1
             self.stats.latencies_ms.append(latency_ms)
+            metrics.inference(
+                self._worker,
+                self._model.name,
+                self._model.version,
+                latency_ms / 1000,
+                stored.scores,
+            )
         else:
             self.stats.duplicates += 1
         await self._producer.publish(self._results_topic, stored)

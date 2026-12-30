@@ -61,9 +61,7 @@ def upload_key(content_id: UUID, version: int, extension: str) -> str:
 class MediaStore(Protocol):
     bucket: str
 
-    async def put(
-        self, key: str, data: bytes, *, content_type: str
-    ) -> str: ...
+    async def put(self, key: str, data: bytes, *, content_type: str) -> str: ...
 
     async def read(self, media_ref: str) -> Media: ...
 

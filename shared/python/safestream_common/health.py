@@ -44,9 +44,7 @@ async def _run_check(
     try:
         ok = await asyncio.wait_for(check(), timeout=timeout_s)
     except TimeoutError:
-        _log.warning(
-            "readiness_check_timeout", check=name, timeout_s=timeout_s
-        )
+        _log.warning("readiness_check_timeout", check=name, timeout_s=timeout_s)
         return "timeout"
     except Exception:
         _log.warning("readiness_check_error", check=name, exc_info=True)

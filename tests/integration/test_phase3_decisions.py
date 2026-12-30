@@ -27,7 +27,15 @@ from typing import Any
 
 import pytest
 from aiokafka import AIOKafkaProducer
-from stack import TOPICS, api_key, env, kafka, query, read_topic, wait_for
+from stack import (
+    TOPICS,
+    api_key,
+    env,
+    kafka_login,
+    query,
+    read_topic,
+    wait_for,
+)
 
 from decision_engine.engine import matches, reproduce
 from decision_engine.policy import SEVERITY, load_policy
@@ -355,7 +363,7 @@ def test_an_exact_duplicate_of_a_sanctioned_item_is_flagged() -> None:
     duplicate = ContentEvent.new_text(original.payload.text, source="api")
 
     async def publish() -> None:
-        producer = AIOKafkaProducer(bootstrap_servers=kafka())
+        producer = AIOKafkaProducer(**kafka_login())
         await producer.start()
         try:
             await producer.send_and_wait(

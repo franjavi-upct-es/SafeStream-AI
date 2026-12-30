@@ -3,7 +3,10 @@
 
 export type Verdict = 'allow' | 'review_required' | 'block';
 export type ReviewState =
-  'unreviewed' | 'escalated' | 'confirmed' | 'overturned';
+  | 'unreviewed'
+  | 'escalated'
+  | 'confirmed'
+  | 'overturned';
 export type ReviewAction = 'confirm' | 'overturn' | 'escalate';
 export type Role = 'viewer' | 'auditor' | 'supervisor' | 'admin';
 
@@ -118,6 +121,49 @@ export interface MetricsSummary {
     inference_p95_ms: number | null;
   }[];
   policies: { version: string; decisions: number }[];
+}
+
+export interface FeatureDrift {
+  /** `score:<category>` for a model output, anything else for an input. */
+  feature: string;
+  psi: number;
+  ks: number;
+  p_value: number;
+  status: 'stable' | 'moderate' | 'major';
+}
+
+export interface ConfusionCounts {
+  tp: number;
+  fp: number;
+  fn: number;
+  tn: number;
+  precision: number | null;
+  recall: number | null;
+  f1: number | null;
+}
+
+export interface ModelReport {
+  worker: string;
+  model_name: string;
+  model_version: string;
+  recommendation: 'none' | 'investigate' | 'retrain';
+  reasons: string[];
+  drift: FeatureDrift[];
+  /** Per category; `any` covers all of them. Absent without ground truth. */
+  evaluation: { labelled: number; any?: ConfusionCounts };
+  created_at: string;
+}
+
+export interface ModelHealth {
+  reports: ModelReport[];
+  models: {
+    worker: string;
+    name: string;
+    version: string;
+    uri: string;
+    revision: string | null;
+    first_served_at: string;
+  }[];
 }
 
 /** Live messages from WS /ws/stream (safestream_common/fanout.py). */
