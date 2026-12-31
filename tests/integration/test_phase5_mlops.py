@@ -53,7 +53,12 @@ def test_ground_truth_reaches_its_table_and_only_there() -> None:
         [row] = asyncio.run(query("SELECT count(*) AS n FROM ground_truth"))
         return int(row["n"])
 
+    if env("PRODUCER_TEXT_SOURCE") != "jigsaw":
+        pytest.skip("ground truth is only produced by labelled sources")
     assert wait_for(lambda: stored() > 10, timeout_s=120)
+
+
+def test_mlops_jobs_have_not_failed() -> None:
     url = f"http://{env('HOST_BIND_ADDRESS')}:{env('MLOPS_WORKER_HTTP_HOST_PORT')}"
     status, body = get_json(f"{url}/status")
     assert status == 200
