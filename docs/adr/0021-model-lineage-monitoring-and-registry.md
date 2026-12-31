@@ -1,6 +1,6 @@
 # ADR-0021: Model lineage, drift monitoring and gated promotion
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-26
 - **Related:** ADR-0006, ADR-0009, ADR-0013, ADR-0015; ARCHITECTURE.md §9;
   `safestream_ml.registry`, `safestream_ml.evaluation`, `services/mlops-worker`,

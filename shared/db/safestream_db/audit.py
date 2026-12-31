@@ -264,6 +264,14 @@ def decode_cursor(value: str) -> tuple[datetime, UUID]:
     return decoded
 
 
+# No verdict before this can still have its content. Verdicts are kept for
+# ever, so without this bound the queue would walk through all the expired
+# ones first, and take longer every month. LEAST ignores the NULL of an empty
+# table.
+OLDEST_JUDGEABLE = """(
+    SELECT LEAST(now(), min(stored_at)) - interval '1 day' FROM content_events
+)"""
+
 _VIEW = """
 SELECT d.*,
        COALESCE(c.content_type,
@@ -356,7 +364,8 @@ class DecisionViews:
         # content event.
         where: list[str] = [
             "(view_source IS NOT NULL"
-            " OR d.created_at > now() - interval '1 day')"
+            " OR d.created_at > now() - interval '1 day')",
+            f"d.decided_at >= {OLDEST_JUDGEABLE}",
         ]
         params: dict[str, Any] = {"limit": spec.limit + 1}
         if spec.decisions:

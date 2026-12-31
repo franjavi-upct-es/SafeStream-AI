@@ -19,17 +19,19 @@ and draft an ADR here instead of guessing.
 | [0006](0006-mlflow-and-otel-from-first-release.md)        | Use MLflow and OpenTelemetry from the first v2 release                            | Accepted |
 | [0007](0007-remove-v1-legacy-code.md)                     | Remove the v1 code base instead of migrating it in place                          | Accepted |
 | [0008](0008-trace-backend-grafana-tempo.md)               | Use Grafana Tempo as the trace backend                                            | Accepted |
-| [0009](0009-ground-truth-topic.md)                        | Publish dataset ground truth on a dedicated topic                                 | Proposed |
-| [0010](0010-synthetic-image-fixtures.md)                  | Generate synthetic images locally; mount real datasets at runtime                 | Proposed |
-| [0011](0011-json-schema-contracts.md)                     | JSON Schema is the source of truth for event contracts                            | Proposed |
-| [0012](0012-build-minio-from-source.md)                   | Build MinIO from upstream source for local development                            | Proposed |
-| [0013](0013-model-baseline-and-serving.md)                | Config-driven Hugging Face models, pinned pretrained defaults                     | Proposed |
-| [0014](0014-consumer-semantics-and-result-persistence.md) | At-least-once consumers, Postgres-backed idempotency, immutable results           | Proposed |
-| [0015](0015-decision-join-and-policy.md)                  | Decision engine joins in PostgreSQL; versioned, hash-checked policy               | Proposed |
-| [0016](0016-embeddings-and-semantic-search.md)            | Embeddings in Qdrant with a single writer; search through an early api-gateway    | Proposed |
+| [0009](0009-ground-truth-topic.md)                        | Publish dataset ground truth on a dedicated topic                                 | Accepted |
+| [0010](0010-synthetic-image-fixtures.md)                  | Generate synthetic images locally; mount real datasets at runtime                 | Accepted |
+| [0011](0011-json-schema-contracts.md)                     | JSON Schema is the source of truth for event contracts                            | Accepted |
+| [0012](0012-build-minio-from-source.md)                   | Build MinIO from upstream source for local development                            | Accepted |
+| [0013](0013-model-baseline-and-serving.md)                | Config-driven Hugging Face models, pinned pretrained defaults                     | Accepted |
+| [0014](0014-consumer-semantics-and-result-persistence.md) | At-least-once consumers, Postgres-backed idempotency, immutable results           | Accepted |
+| [0015](0015-decision-join-and-policy.md)                  | Decision engine joins in PostgreSQL; versioned, hash-checked policy               | Accepted |
+| [0016](0016-embeddings-and-semantic-search.md)            | Embeddings in Qdrant with a single writer; search through an early api-gateway    | Accepted |
 | [0017](0017-gateway-edge-auth-and-live-stream.md)         | One public edge: API keys in PostgreSQL, Redis limits, live stream in the gateway | Accepted |
 | [0018](0018-human-review-model.md)                        | Append-only human reviews with linear history                                     | Accepted |
 | [0019](0019-triage-ui.md)                                 | Same-origin React UI, keyboard-first triage, occlusion highlighting               | Accepted |
-| [0020](0020-telemetry-pipeline.md)                        | Telemetry: one OTLP endpoint, three backends, no content                          | Proposed |
-| [0021](0021-model-lineage-monitoring-and-registry.md)     | Model lineage, drift monitoring and gated promotion                               | Proposed |
-| [0022](0022-least-privilege-and-data-retention.md)        | One identity per service, data retention and PII redaction                        | Proposed |
+| [0020](0020-telemetry-pipeline.md)                        | Telemetry: one OTLP endpoint, three backends, no content                          | Accepted |
+| [0021](0021-model-lineage-monitoring-and-registry.md)     | Model lineage, drift monitoring and gated promotion                               | Accepted |
+| [0022](0022-least-privilege-and-data-retention.md)        | One identity per service, data retention and PII redaction                        | Accepted |
+| [0023](0023-embedding-expiry.md)                          | Embeddings expire with their text, unless they are sanctioned                     | Accepted |
+| [0024](0024-capacity-and-load-testing.md)                 | Consumers work on several partitions at once; load tests go through the API       | Accepted |

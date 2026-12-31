@@ -6,7 +6,7 @@
 
 [project]
 name = "safestream-ai"
-version = "2.0.0.dev0"
+version = "2.0.0rc1"
 requires-python = ">=3.12"
 dependencies = []
 
@@ -36,7 +36,7 @@ dev = [
   "ruff>=0.7.0",
   "mypy>=1.13.0",
   "httpx>=0.27.0",
-  "fakeredis>=2.40,<3",   # in-process Redis for rate-limit and fan-out tests
+  "fakeredis>=2.40,<3",     # in-process Redis for rate-limit and fan-out tests
 ]
 
 [tool.pytest.ini_options]
@@ -52,19 +52,24 @@ testpaths = [
   "services/embedding-worker/tests",
   "services/api-gateway/tests",
   "services/mlops-worker/tests",
+  "tests/load",
   "tests/integration",
 ]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
-markers = [
-  "integration: needs the Docker Compose `core` profile running",
-]
+markers = ["integration: needs the Docker Compose `core` profile running"]
 
 [tool.ruff]
 line-length = 80
 target-version = "py312"
-extend-exclude = [".venv", "**/__pycache__", "**/.pytest_cache", "ui/node_modules", "ui/dist"]
+extend-exclude = [
+  ".venv",
+  "**/__pycache__",
+  "**/.pytest_cache",
+  "ui/node_modules",
+  "ui/dist",
+]
 
 [tool.ruff.lint]
 select = [
@@ -76,8 +81,8 @@ select = [
   "SIM", # flake8-simplify
 ]
 ignore = [
-  "E501",   # long lines are left to the formatter
-  "B008",   # FastAPI's Depends() default uses function calls intentionally
+  "E501", # long lines are left to the formatter
+  "B008", # FastAPI's Depends() default uses function calls intentionally
 ]
 
 [tool.ruff.lint.isort]
@@ -137,4 +142,3 @@ mypy_path = [
 module = ["transformers", "transformers.*"]
 follow_imports = "skip"
 follow_untyped_imports = true
-

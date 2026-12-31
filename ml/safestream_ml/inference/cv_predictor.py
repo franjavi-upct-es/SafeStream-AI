@@ -1,5 +1,5 @@
 # ml/safestream_ml/inference/cv_predictor.py
-"""Image moderation predictor over any Highing Face image classifier."""
+"""Image moderation predictor over any Hugging Face image classifier."""
 
 import io
 from collections.abc import Sequence

@@ -138,8 +138,9 @@ def test_rows_cover_every_column_except_server_defaults() -> None:
 
 def test_revision_history_is_linear_with_a_single_head() -> None:
     scripts = ScriptDirectory.from_config(alembic_config())
-    assert scripts.get_heads() == ["0004"]
+    assert scripts.get_heads() == ["0005"]
     assert [r.revision for r in scripts.walk_revisions()] == [
+        "0005",
         "0004",
         "0003",
         "0002",

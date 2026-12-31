@@ -1,6 +1,6 @@
 # ADR-0011: JSON Schema is the source of truth for event contracts
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-10-29
 - **Related:** ARCHITECTURE.md §5; project rule 3; `shared/schemas/`
 

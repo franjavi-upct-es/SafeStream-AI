@@ -3,6 +3,7 @@
 
 import math
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -332,3 +333,61 @@ async def test_reviews_of_another_decision_do_not_touch_the_point(
     await store.apply_review(reviewed(current, "confirm"))
     [hit] = await store.search(unit(1, 0, 0, 0), model_version=MODEL, limit=1)
     assert hit.decision == "review_required"
+
+
+async def test_expiry_deletes_old_points_but_keeps_sanctioned_ones(
+    store: VectorStore,
+) -> None:
+    now = utcnow()
+
+    async def add(age_days: int, decision: str | None) -> ContentEvent:
+        event = text().model_copy(
+            update={"occurred_at": now - timedelta(days=age_days)}
+        )
+        await store.upsert(
+            event,
+            unit(1, 0, 0, 0),
+            model_version=MODEL,
+            decision=verdict(event, decision) if decision else None,
+        )
+        return event
+
+    def review(event: ContentEvent, was: Decision, final: str) -> AuditEvent:
+        return AuditEvent(
+            event_id=uuid4(),
+            content_id=event.content_id,
+            decision_event_id=was.event_id,
+            action="overturn",
+            final_decision=final,  # type: ignore[arg-type]
+            reviewer=Reviewer(id="r", role="auditor"),
+            occurred_at=now,
+        )
+
+    old_allowed = await add(31, "allow")
+    old_pending = await add(31, None)
+    old_blocked = await add(31, "block")
+    old_in_review = await add(400, "review_required")
+    recent = await add(29, "allow")
+    # The verdict in force counts, not the machine's.
+    freed = await add(31, None)
+    was_blocked = verdict(freed, "block")
+    await store.set_decision(was_blocked)
+    await store.apply_review(review(freed, was_blocked, "allow"))
+    caught = await add(31, None)
+    was_allowed = verdict(caught, "allow")
+    await store.set_decision(was_allowed)
+    await store.apply_review(review(caught, was_allowed, "block"))
+
+    cutoff = now - timedelta(days=30)
+    assert await store.expire(cutoff) == 3
+    left = {
+        hit.content_id
+        for hit in await store.search(
+            unit(1, 0, 0, 0), model_version=MODEL, limit=20
+        )
+    }
+    assert left == {
+        e.content_id for e in (old_blocked, old_in_review, recent, caught)
+    }
+    assert not left & {e.content_id for e in (old_allowed, old_pending, freed)}
+    assert await store.expire(cutoff) == 0

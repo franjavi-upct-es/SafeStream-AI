@@ -23,15 +23,16 @@ with `make observability && make smoke` and `make ci`.
 
 ## Data
 
-| Control                                                  | Verified by                                                                  |
-| -------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Personal data is masked before text is stored or shown   | `test_phase5_security.py::test_personal_data_is_masked_before_it_is_stored`  |
-| Content is deleted, and reviewers forgotten, on schedule | `test_db_results.py::test_retention_deletes_content_and_forgets_reviewers`   |
-| Images expire with the text                              | `test_phase5_security.py::test_retention_is_configured_and_running`          |
-| Reviews are kept at least six months                     | database check, `test_db_unit.py`                                            |
-| Metrics hold no ids or text                              | `test_phase5_observability.py::test_telemetry_carries_no_content_and_no_ids` |
-| Rejected input is not quoted in logs                     | `test_consumer.py`, `test_telemetry.py`                                      |
-| Live messages name a reviewer's role, not the person     | `test_fanout.py`                                                             |
+| Control                                                  | Verified by                                                                         |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Personal data is masked before text is stored or shown   | `test_phase5_security.py::test_personal_data_is_masked_before_it_is_stored`         |
+| Content is deleted, and reviewers forgotten, on schedule | `test_db_results.py::test_retention_deletes_content_and_forgets_reviewers`          |
+| Embeddings of allowed text expire with it (ADR-0023)     | `test_phase6_operations.py::test_old_embeddings_expire_in_qdrant_unless_sanctioned` |
+| Images expire with the text                              | `test_phase5_security.py::test_retention_is_configured_and_running`                 |
+| Reviews are kept at least six months                     | database check, `test_db_unit.py`                                                   |
+| Metrics hold no ids or text                              | `test_phase5_observability.py::test_telemetry_carries_no_content_and_no_ids`        |
+| Rejected input is not quoted in logs                     | `test_consumer.py`, `test_telemetry.py`                                             |
+| Live messages name a reviewer's role, not the person     | `test_fanout.py`                                                                    |
 
 ## Supply chain and configuration
 
@@ -57,6 +58,7 @@ exposing it to anybody else.
 4. **Rate limiting fails open** when Redis is down (accepted in ADR-0017). Set
    `GATEWAY_RATE_LIMIT_FAIL_OPEN=false` for a public deployment.
 5. **Reviewers sign in with API keys,** not single sign-on.
-6. **Embeddings do not expire** (ADR-0022).
+6. **Embeddings of sanctioned text do not expire,** because the near-duplicate
+   check needs them (ADR-0023).
 7. **`content.raw` and `content.dlq` hold unmasked text** for 7 and 30 days.
 8. **Dependencies and images are not scanned** for known vulnerabilities in CI.

@@ -1,10 +1,12 @@
 # services/embedding-worker/tests/test_embedding_worker.py
 """embedding-worker end to end: tiny model, in-process Qdrant, fake Kafka."""
 
+import dataclasses
 import logging
 import os
 import time
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -147,6 +149,7 @@ def settings(models_yaml: Path) -> AppSettings:
             models_config_path=models_yaml,
             embed_token=SecretStr(TOKEN),
             neighbour_min_similarity=0.5,
+            retention_days=30,
         ),
     )
 
@@ -172,6 +175,7 @@ def test_worker_settings_require_port_models_and_a_long_token() -> None:
         "WORKER_HTTP_PORT",
         "WORKER_MODELS_CONFIG_PATH",
         "WORKER_EMBED_TOKEN",
+        "WORKER_RETENTION_DAYS",
     ):
         os.environ.pop(name, None)
     with pytest.raises(ValidationError) as info:
@@ -180,12 +184,14 @@ def test_worker_settings_require_port_models_and_a_long_token() -> None:
         "http_port",
         "models_config_path",
         "embed_token",
+        "retention_days",
     }
     with pytest.raises(ValidationError, match="at least 24"):
         WorkerSettings(
             http_port=1,
             models_config_path=Path("/x"),
             embed_token=SecretStr("short"),
+            retention_days=30,
         )
 
 
@@ -456,3 +462,57 @@ async def test_reviews_made_before_the_embedding_are_not_lost(
     ).neighbours or []
     assert neighbour.content_id == event.content_id
     assert neighbour.decision == "block"
+
+
+def test_old_embeddings_are_deleted_in_the_background(
+    models_yaml: Path,
+) -> None:
+    old = ContentEvent.new_text("a month ago", source="api").model_copy(
+        update={"occurred_at": utcnow() - timedelta(days=31)}
+    )
+    new = ContentEvent.new_text("just now", source="api")
+    base = settings(models_yaml)
+    app = create_app(
+        dataclasses.replace(
+            base,
+            worker=base.worker.model_copy(
+                update={"retention_interval_s": 0.05}
+            ),
+        ),
+        producer_backend=FakeProducerBackend(),
+        consumer_backend=FakeConsumerBackend(
+            batches=[[record_of(old), record_of(new)]]
+        ),
+        decisions_consumer_backend=FakeConsumerBackend(),
+        repository=InMemoryResultRepository(),
+        repository_ping=InMemoryResultRepository().ping,
+        decision_lookup=DictDecisions(),
+        review_lookup=DictReviews(),
+        vector_store=(vectors := store()),
+        tracer_provider=TracerProvider(),
+    )
+
+    async def ids() -> set[UUID]:
+        hits = await vectors.search(
+            [1.0] + [0.0] * (TINY_EMBEDDING_DIMENSION - 1),
+            model_version="tiny-0",
+            limit=10,
+        )
+        return {h.content_id for h in hits}
+
+    with TestClient(app) as client:
+        portal = client.portal
+        assert portal is not None
+        wait_until(
+            lambda: (
+                client.get("/status").json().get("consumer", {}).get("handled")
+                == 2
+            )
+        )
+        wait_until(lambda: portal.call(ids) == {new.content_id})
+        wait_until(
+            lambda: client.get("/status").json()["retention"] is not None
+        )
+        status = client.get("/status").json()
+    assert "embeddings_deleted" in status["retention"]
+    assert status["job_failures"] == {}

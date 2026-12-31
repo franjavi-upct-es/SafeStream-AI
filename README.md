@@ -5,15 +5,16 @@ through a Kafka-compatible event backbone into specialised inference workers; a
 single decision engine turns their results into auditable verdicts that human
 reviewers can inspect, search semantically and correct.
 
-> **Status: v2 rebuild — Phase 5 (MLOps, observability and security) complete.**
-> Content flows from the producer or the API through the NLP, CV and embedding
-> workers to one reproducible verdict per item. Reviewers see verdicts arrive
-> live in the triage UI, confirm, overturn or escalate them from the keyboard,
-> and search moderated text semantically. Every item can be followed across
-> services in Grafana, models are watched for drift, and each service holds only
-> the permissions it needs. Load testing and the release candidate are Phase 6.
-> The v1 implementation was retired (ADR-0007) and remains in git history. See
-> [ROADMAP.md](ROADMAP.md).
+> **Status: v2 release candidate, 2.0.0-rc.1** (see
+> [the release notes](docs/releases/2.0.0-rc.1.md)). Content flows from the
+> producer or the API through the NLP, CV and embedding workers to one
+> reproducible verdict per item. Reviewers see verdicts arrive live in the
+> triage UI, confirm, overturn or escalate them from the keyboard, and search
+> moderated text semantically. Every item can be followed across services in
+> Grafana, models are watched for drift, and each service holds only the
+> permissions it needs. It meets its latency targets at 5 events/s on the target
+> machine. The v1 implementation was retired (ADR-0007) and remains in git
+> history. See [ROADMAP.md](ROADMAP.md).
 
 ## Documentation
 
@@ -24,6 +25,8 @@ reviewers can inspect, search semantically and correct.
 | [ROADMAP.md](ROADMAP.md)                                 | Phased delivery plan and current progress               |
 | [docs/adr/](docs/adr/README.md)                          | Architecture decision records                           |
 | [docs/security-checklist.md](docs/security-checklist.md) | Security controls, how each is verified, what is open   |
+| [docs/runbooks/](docs/runbooks/README.md)                | Startup and sizing, incidents, DLQ replay, rollback     |
+| [docs/releases/](docs/releases/2.0.0-rc.1.md)            | Release notes                                           |
 
 ## What exists today
 
@@ -84,6 +87,8 @@ make api-key NAME=ui-me SCOPES=read+audit ROLE=supervisor   # prints your key on
 make observability       # optional: add Grafana, Prometheus, Loki, Tempo, MLflow
 make smoke               # integration tests against the running stack
 make latency             # p50/p95/p99 per worker and event-to-decision
+make load-test           # load through the API against the SLOs (leaves test data)
+make dlq                 # messages that could not be processed
 make down                # stop (add `make clean` to delete volumes)
 ```
 
@@ -103,7 +108,9 @@ With the default `.env`:
 | MinIO console                      | `http://127.0.0.1:9001` (root credentials from `.env`)                                                  |
 | Redpanda Console                   | `http://127.0.0.1:8088`; start with `COMPOSE_PROFILES=dev make up`                                      |
 
-> **Upgrading from Phase 4:** copy the new `.env.example` over `.env` and run
+> **Upgrading from Phase 5:** add the new variables of `.env.example` to `.env`
+> (listed in the [release notes](docs/releases/2.0.0-rc.1.md)), then `make up`.
+> **From Phase 4 or earlier:** copy the new `.env.example` over `.env` and run
 > `make clean` once. Redpanda reads its login settings only when it starts on an
 > empty volume, so the services cannot sign in to an old one.
 
@@ -147,10 +154,11 @@ before anything is compared.
 
 ### Data retention
 
-Text and images are deleted after `RETENTION_CONTENT_DAYS` (30). Reviewer names
-and notes are erased after `RETENTION_REVIEW_DAYS` (184, six months); the
-outcome stays. Personal data such as e-mails and phone numbers is masked before
-text is stored (`ENGINE_REDACT_PII`). See ADR-0022.
+Text, images and the embeddings of allowed text are deleted after
+`RETENTION_CONTENT_DAYS` (30). Reviewer names and notes are erased after
+`RETENTION_REVIEW_DAYS` (184, six months); the outcome stays. Personal data such
+as e-mails and phone numbers is masked before text is stored
+(`ENGINE_REDACT_PII`). See ADR-0022 and ADR-0023.
 
 ### Using real datasets
 
@@ -161,6 +169,10 @@ then set in `.env`:
 PRODUCER_TEXT_SOURCE=jigsaw          # reads data/jigsaw/train.csv
 PRODUCER_IMAGE_SOURCE=directory      # reads every image under data/images/
 ```
+
+The default text model was trained on Jigsaw's `train.csv`, so its scores on
+that file look better than they are. To judge it, use `test.csv` joined with
+`test_labels.csv`; rows labelled `-1` were never scored and are skipped.
 
 ### Serving your own models
 

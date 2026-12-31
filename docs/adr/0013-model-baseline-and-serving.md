@@ -1,6 +1,6 @@
 # ADR-0013: Config-driven Hugging Face models, pinned pretrained defaults
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-14
 - **Related:** ROADMAP.md Phase 2; ADR-0006; `shared/config/models.yaml`,
   `ml/safestream_ml/`

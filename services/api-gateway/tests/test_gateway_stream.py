@@ -2,6 +2,7 @@
 """WS /ws/stream: authentication, origins, fan-out, limits, slow clients."""
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Iterator
@@ -15,6 +16,7 @@ from api_gateway.auth import Principal
 from api_gateway.stream import Hub
 from api_gateway.testing import Harness
 from safestream_common.fanout import InMemoryBroker
+from safestream_common.schemas import utcnow
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore:Payload indexes have no effect:UserWarning"
@@ -259,3 +261,37 @@ async def test_the_live_push_joins_the_trace_and_hides_it_from_browsers() -> (
     push = exporter.get_finished_spans()[-1]
     assert push.name == "stream decision push"
     assert push.context.trace_id == decided.get_span_context().trace_id
+
+
+async def test_the_subscriber_loop_relays_with_trace_and_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The loop itself must use `relay`: with `dispatch`, browsers would get
+    the internal `trace` field and the push latency would never be measured."""
+    pushes: list[str] = []
+    monkeypatch.setattr(
+        "api_gateway.stream.metrics.push_latency",
+        lambda kind, seconds: pushes.append(kind),
+    )
+    broker = InMemoryBroker()
+    hub = Hub(broker, ["d"], queue_size=5)
+    connection = hub.open(principal(), max_per_client=1)
+    assert connection is not None
+    stop = asyncio.Event()
+    task = asyncio.create_task(hub.run(stop))
+    await asyncio.wait_for(hub.subscribed.wait(), 2)
+    await broker.publish(
+        "d",
+        {
+            "type": "decision",
+            "data": {"decided_at": utcnow().isoformat()},
+            "trace": {"traceparent": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"},
+        },
+    )
+    received = await asyncio.wait_for(connection.queue.get(), 2)
+    stop.set()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    assert "trace" not in received
+    assert pushes == ["decision"]

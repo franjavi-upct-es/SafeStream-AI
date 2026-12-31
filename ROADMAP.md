@@ -164,18 +164,31 @@ backlog:** single sign-on for reviewers; personal API keys stay.
 expiry for embeddings in Qdrant (ADR-0022, open question); alert routing; labels
 for images, without which the image model's quality is not measured.
 
-## Phase 6 — Weeks 11–12: Load Testing and Release Candidate
+## Phase 6 — Weeks 11–12: Load Testing and Release Candidate ✅
 
 **Goals:** validated release candidate.
 
-- Run load tests for ingestion, inference, decision, and WebSocket fan-out.
-- Tune Kafka partitions, consumer concurrency, and DB indexes.
-- Validate SLOs: text p95 ≤ 800 ms, image p95 ≤ 1500 ms, WebSocket push ≤ 1 s.
-- Produce runbooks: startup, DLQ replay, model rollback, incident response.
-- Freeze v2.0-next release candidate.
+- [x] Build a load test that covers ingestion, inference, decision and WebSocket
+      fan-out (`make load-test`, ADR-0024).
+- [x] Tune partitions, consumer concurrency and database queries from its
+      results.
+- [x] Validate the SLOs on the target machine at 5 events/s with real models and
+      real comments: text p95 ≤ 800 ms, image p95 ≤ 1500 ms, WebSocket push ≤ 1
+      s. Measured on 2026-12-31: 452, 273 and 39 ms.
+- [x] Expire embeddings of allowed content (ADR-0023, carried over from Phase
+      5).
+- [x] Write runbooks for startup, DLQ replay, rollback and incident response,
+      and run their commands against the stack.
+- [x] Prepare release candidate 2.0.0-rc.1 with
+      [release notes](docs/releases/2.0.0-rc.1.md).
 
-**Exit criteria:** load-test report accepted; DLQ replay tested; rollback
-tested; release notes and runbooks published.
+**Exit criteria (met):** load-test report accepted; DLQ replay tested; rollback
+tested; release notes and runbooks published. Checked by
+`tests/integration/test_phase6_operations.py` and `tests/load/`.
+
+**Carried forward:** evaluating the text model on data it was not trained on;
+labels for images; alert routing; a faster text model (int8 or ONNX) if traffic
+outgrows the target machine.
 
 ## Backlog Priorities
 

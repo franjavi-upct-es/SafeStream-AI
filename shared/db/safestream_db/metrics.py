@@ -14,6 +14,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from safestream_db.audit import OLDEST_JUDGEABLE
+
 _DECISIONS = text(
     """
     SELECT decision, reason, count(*) AS n FROM decisions
@@ -31,7 +33,7 @@ _REVIEWS = text(
     """
 )
 _QUEUE = text(
-    """
+    f"""
     SELECT count(*) FILTER (WHERE r.action IS NULL) AS unreviewed,
            count(*) FILTER (WHERE r.action = 'escalate') AS escalated
     FROM decisions d
@@ -41,6 +43,7 @@ _QUEUE = text(
         ORDER BY a.created_at DESC, a.event_id DESC LIMIT 1
     ) r ON true
     WHERE d.decision = 'review_required'
+      AND d.decided_at >= {OLDEST_JUDGEABLE}
       AND (d.created_at > now() - interval '1 day' OR EXISTS (
           SELECT 1 FROM content_events c
           WHERE c.idempotency_key = d.idempotency_key))

@@ -1,6 +1,6 @@
 # ADR-0010: Generate synthetic images locally; mount real datasets at runtime
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-10-29
 - **Related:** ROADMAP.md Phase 1; project rule 2
 

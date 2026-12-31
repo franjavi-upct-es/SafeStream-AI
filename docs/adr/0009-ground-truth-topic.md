@@ -1,6 +1,6 @@
 # ADR-0009: Publish dataset ground truth on a dedicated topic
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-06
 - **Related:** ARCHITECTURE.md §5; `shared/schemas/ground_truth.schema.json`
 

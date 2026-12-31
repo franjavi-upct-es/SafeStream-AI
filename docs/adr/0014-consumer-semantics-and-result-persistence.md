@@ -1,6 +1,6 @@
 # ADR-0014: At-least-once consumers, Postgres-backed idempotency, immutable results
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-14
 - **Related:** project rules 4, 6, 7; ARCHITECTURE.md §5, §7;
   `safestream_common.consumer`, `safestream_common.inference`, `safestream_db`

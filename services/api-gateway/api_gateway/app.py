@@ -262,7 +262,9 @@ def create_app(
         request: Request, event: ContentEvent
     ) -> Accepted:
         try:
-            await svc(request).producer.publish(topics.raw, event)
+            await svc(request).producer.publish(
+                topics.raw, event, timeout_s=g.publish_timeout_s
+            )
         except Exception as exc:
             _log.warning("ingest_publish_failed", exc_info=True)
             raise HTTPException(
@@ -525,7 +527,18 @@ def create_app(
 
         async def publish() -> None:
             # Inside the review's transaction: no event, no review.
-            await services.producer.publish(topics.audit, review)
+            await services.producer.publish(
+                topics.audit, review, timeout_s=g.publish_timeout_s
+            )
+
+        # Checked first, because an event that timed out can still be
+        # delivered later, and then it would announce a review that was
+        # rolled back.
+        if not await services.producer.broker_reachable():
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "could not record the review",
+            )
 
         try:
             stored, created = await services.reviews.add(

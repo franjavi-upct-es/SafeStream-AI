@@ -98,6 +98,9 @@ class ConsumerSettings(BaseSettings):
     auto_offset_reset: Literal["earliest", "latest"] = "earliest"
     max_poll_records: int = Field(default=50, ge=1, le=10_000)
     poll_timeout_ms: int = Field(default=1_000, ge=10)
+    # Partitions handled at the same time; more than TOPIC_PARTITIONS per
+    # subscribed topic has no effect.
+    concurrency: int = Field(default=1, ge=1, le=64)
     # Inference on CPU can be slow; stay in the group while a batch runs.
     max_poll_interval_ms: int = Field(default=300_000, ge=1_000)
     session_timeout_ms: int = Field(default=30_000, ge=1_000)

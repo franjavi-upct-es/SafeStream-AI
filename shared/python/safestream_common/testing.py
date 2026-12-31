@@ -19,14 +19,22 @@ from aiokafka.errors import CommitFailedError, KafkaConnectionError
 from safestream_common.kafka import contract_headers
 from safestream_common.schemas import Contract, ModelResult, Worker
 
-TP = TopicPartition("content.raw", 0)
-
 
 @dataclass
 class FakeProducerBackend:
     sent: list[dict[str, Any]] = field(default_factory=list)
     fail_next: int = 0
+    # A broker that went away: like the real idempotent producer, sending then
+    # waits for ever, and asking for metadata fails.
+    down: bool = False
     started: bool = False
+
+    @property
+    def client(self) -> "FakeProducerBackend":
+        return self
+
+    async def force_metadata_update(self) -> bool:
+        return not self.down
 
     async def start(self) -> None:
         self.started = True
@@ -35,6 +43,8 @@ class FakeProducerBackend:
         self.started = False
 
     async def send_and_wait(self, topic: str, **kwargs: Any) -> None:
+        if self.down:
+            await asyncio.Event().wait()
         if self.fail_next > 0:
             self.fail_next -= 1
             raise KafkaConnectionError("broker unavailable")
@@ -58,6 +68,7 @@ class FakeConsumerBackend:
         default_factory=list
     )
     commits: int = 0
+    committed: dict[TopicPartition, int] = field(default_factory=dict)
     fail_commit: bool = False
     started: bool = False
 
@@ -73,15 +84,30 @@ class FakeConsumerBackend:
         timeout_ms: int = 0,
         max_records: int | None = None,
     ) -> Mapping[TopicPartition, list[ConsumerRecord[bytes, bytes]]]:
-        if self.batches:
-            return {TP: self.batches.pop(0)}
+        # A partition still at work is not asked for: its batch has to wait.
+        if self.batches and self.assignment() <= set(partitions):
+            batch: dict[TopicPartition, list[ConsumerRecord[bytes, bytes]]] = {}
+            for item in self.batches.pop(0):
+                where = TopicPartition(item.topic, item.partition)
+                batch.setdefault(where, []).append(item)
+            return batch
         await asyncio.sleep(0.001)
         return {}
 
-    async def commit(self) -> None:
+    def assignment(self) -> set[TopicPartition]:
+        """The partitions of the next batch, or one that is always idle."""
+        waiting = {
+            TopicPartition(r.topic, r.partition)
+            for batch in self.batches[:1]
+            for r in batch
+        }
+        return waiting or {TopicPartition("content.raw", 99)}
+
+    async def commit(self, offsets: dict[TopicPartition, int]) -> None:
         if self.fail_commit:
             raise CommitFailedError("rebalanced")
         self.commits += 1
+        self.committed.update(offsets)
 
 
 _offset = 0
@@ -93,12 +119,13 @@ def record(
     headers: list[tuple[str, bytes]] | None = None,
     key: bytes | None = None,
     topic: str = "content.raw",
+    partition: int = 0,
 ) -> ConsumerRecord[bytes, bytes]:
     global _offset
     _offset += 1
     return ConsumerRecord(
         topic=topic,
-        partition=0,
+        partition=partition,
         offset=_offset,
         timestamp=0,
         timestamp_type=0,

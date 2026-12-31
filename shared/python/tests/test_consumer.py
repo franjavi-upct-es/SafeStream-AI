@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import contextlib
 import json
 from typing import Any
 
@@ -58,6 +59,7 @@ def make(
     dlq_backend: FakeProducerBackend | None = None,
     tracer_provider: TracerProvider | None = None,
     clock: Any = None,
+    concurrency: int = 1,
 ) -> tuple[
     ContractConsumer[ContentEvent], FakeConsumerBackend, FakeProducerBackend
 ]:
@@ -78,6 +80,7 @@ def make(
         retry_policy=NO_WAIT,
         tracer=tracer_provider.get_tracer("t") if tracer_provider else None,
         sleep=no_sleep,
+        concurrency=concurrency,
         dlq_policy=RetryPolicy(attempts=2, base_delay_s=0, max_delay_s=0),
         **kwargs,
     )
@@ -238,6 +241,145 @@ async def test_one_poison_record_does_not_block_the_batch() -> None:
     assert handler.calls == [second]
     assert len(dlq.sent) == 1
     assert backend.commits == 1
+
+
+async def test_partitions_run_side_by_side_and_each_one_in_order() -> None:
+    events = {
+        (p, n): ContentEvent.new_text(f"{p}/{n}", source="api")
+        for p in range(3)
+        for n in range(3)
+    }
+    active: set[str] = set()
+    most = 0
+    done: list[str] = []
+
+    async def handler(event: ContentEvent, record: Record) -> None:
+        nonlocal most
+        name = str(event.payload.text)
+        # Never two records of one partition at once.
+        assert name[0] not in {other[0] for other in active}
+        active.add(name)
+        most = max(most, len(active))
+        await asyncio.sleep(0.002)
+        active.remove(name)
+        done.append(name)
+
+    consumer, backend, _ = make(
+        handler,
+        batches=[[record_of(e, partition=p) for (p, _), e in events.items()]],
+        concurrency=2,
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(consumer.run(stop))
+    for _ in range(200):
+        if len(done) == len(events):
+            break
+        await asyncio.sleep(0.005)
+    stop.set()
+    await asyncio.wait_for(task, 2)
+
+    assert most == 2
+    for p in range(3):
+        assert [d for d in done if d[0] == str(p)] == [
+            f"{p}/{n}" for n in range(3)
+        ]
+    # Each partition commits what it finished, on its own.
+    assert backend.commits == len(backend.committed) == 3
+
+
+async def test_a_slow_record_does_not_hold_up_other_partitions() -> None:
+    release = asyncio.Event()
+    done: list[str] = []
+
+    async def handler(event: ContentEvent, record: Record) -> None:
+        if event.payload.text == "slow":
+            await release.wait()
+        done.append(str(event.payload.text))
+
+    def message(text: str, partition: int) -> Record:
+        event = ContentEvent.new_text(text, source="api")
+        return record_of(event, partition=partition)
+
+    # Polled one after the other, while the first is still being handled.
+    consumer, backend, _ = make(
+        handler,
+        batches=[[message("slow", 0)], [message("a", 1)], [message("b", 1)]],
+        concurrency=2,
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(consumer.run(stop))
+    for _ in range(200):
+        if len(done) == 2:
+            break
+        await asyncio.sleep(0.005)
+    assert done == ["a", "b"]
+    assert {p.partition for p in backend.committed} == {1}
+
+    stop.set()
+    release.set()
+    await asyncio.wait_for(task, 2)
+    assert done == ["a", "b", "slow"]
+    assert {p.partition for p in backend.committed} == {0, 1}
+
+
+async def test_shutdown_commits_what_was_done_and_leaves_the_rest() -> None:
+    stop = asyncio.Event()
+    calls = 0
+
+    async def handler(event: ContentEvent, record: Record) -> None:
+        nonlocal calls
+        calls += 1
+        stop.set()
+
+    records = [record_of(EVENT) for _ in range(3)]
+    consumer, backend, _ = make(handler, batches=[records])
+    await asyncio.wait_for(consumer.run(stop), 2)
+    assert calls == 1
+    assert list(backend.committed.values()) == [records[0].offset + 1]
+
+
+async def test_a_record_stuck_in_its_handler_fails_readiness() -> None:
+    now = [0.0]
+    started = asyncio.Event()
+
+    async def handler(event: ContentEvent, record: Record) -> None:
+        started.set()
+        await asyncio.sleep(60)
+
+    # The loop keeps polling the other partitions all along.
+    consumer, _, _ = make(
+        handler,
+        batches=[[record_of(EVENT)]],
+        clock=lambda: now[0],
+        concurrency=2,
+    )
+    await consumer.start()
+    task = asyncio.create_task(consumer.run(asyncio.Event()))
+    await asyncio.wait_for(started.wait(), 2)
+    assert consumer.ready() is True
+    now[0] = 61.0
+    await asyncio.sleep(0.02)
+    assert consumer.ready() is False
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def test_a_dlq_outage_in_one_partition_stops_the_consumer() -> None:
+    async def handler(event: ContentEvent, record: Record) -> None:
+        if record.partition == 0:
+            raise ConnectionError("db down")
+        await asyncio.sleep(5)
+
+    consumer, backend, _ = make(
+        handler,
+        batches=[[record_of(EVENT, partition=p) for p in range(2)]],
+        dlq_backend=FakeProducerBackend(fail_next=100),
+        concurrency=2,
+    )
+    with pytest.raises(RetryError):
+        await asyncio.wait_for(consumer.run(asyncio.Event()), timeout=2)
+    assert backend.commits == 0
 
 
 async def test_commit_failures_are_tolerated() -> None:

@@ -24,6 +24,7 @@ from safestream_common.schemas import (
     ContractViolation,
     DlqEnvelope,
 )
+from safestream_common.testing import FakeProducerBackend
 
 
 @dataclass
@@ -190,3 +191,22 @@ async def test_topic_ready_requires_start_and_existing_topic(
     await producer.start()
     assert await producer.topic_ready("content.raw") is True
     assert await producer.topic_ready("content.missing") is False
+
+
+async def test_a_lost_broker_is_noticed_and_does_not_hang_callers() -> None:
+    backend = FakeProducerBackend()
+    producer = ContractProducer(backend)
+    await producer.start()
+    event = ContentEvent.new_text("hi", source="api")
+    assert await producer.broker_reachable()
+    assert await producer.topic_ready("content.raw")
+
+    backend.down = True
+    assert not await producer.broker_reachable()
+    assert not await producer.topic_ready("content.raw")
+    with pytest.raises(TimeoutError):
+        await producer.publish("content.raw", event, timeout_s=0.01)
+
+    backend.down = False
+    await producer.publish("content.raw", event, timeout_s=1)
+    assert len(backend.sent) == 1

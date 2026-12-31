@@ -13,11 +13,14 @@ upsert, publish `content.embedding.results`) and `content.decisions` +
 `content.audit` (copy each verdict, then each human review, onto its Qdrant
 point, so neighbours carry the verdict in force). The worker never publishes
 decisions (rule 4); it only reads them.
+
+A background loop deletes old points that are not sanctioned (ADR-0023).
 """
 
 import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable, Mapping
+from datetime import timedelta
 from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, status
@@ -32,6 +35,7 @@ from embedding_worker.model import (
     ReviewLookup,
     embedding_predict,
 )
+from safestream_common import metrics
 from safestream_common.consumer import (
     ConsumerBackend,
     ContractConsumer,
@@ -43,11 +47,18 @@ from safestream_common.internal_auth import bearer_token_guard
 from safestream_common.kafka import ContractProducer, ProducerBackend
 from safestream_common.logging import get_logger
 from safestream_common.retry import retry_async
-from safestream_common.schemas import AuditEvent, Contract, Decision, ModelRef
+from safestream_common.schemas import (
+    AuditEvent,
+    Contract,
+    Decision,
+    ModelRef,
+    utcnow,
+)
 from safestream_common.worker_app import (
     CONNECT_POLICY,
     WorkerRuntime,
     create_worker_app,
+    every,
     inference_runtime,
     start_consumer,
 )
@@ -165,6 +176,16 @@ def create_app(
                     await store.apply_review(event)
                 else:
                     await store.set_decision(event)
+                    # Topics have no order between them: after a pause, the
+                    # review of this verdict may have come first and found
+                    # nothing to change.
+                    for review in await reviews.of(event.event_id):
+                        await store.apply_outcome(
+                            content_id=event.content_id,
+                            decision_event_id=event.event_id,
+                            action=review.action,
+                            final_decision=review.final_decision,
+                        )
 
             topics = settings.topics
             inputs: dict[str, type[Contract]] = {
@@ -172,7 +193,12 @@ def create_app(
                 topics.audit: AuditEvent,
             }
             follower_settings = settings.consumer.model_copy(
-                update={"group_id": f"{settings.consumer.group_id}.decisions"}
+                update={
+                    "group_id": f"{settings.consumer.group_id}.decisions",
+                    # One at a time: cheap work, and the two topics concern
+                    # the same points.
+                    "concurrency": 1,
+                }
             )
             follower = await start_consumer(
                 decisions_consumer_backend
@@ -210,11 +236,27 @@ def create_app(
             extra_consumers=follow_decisions,
             register=model_registration(engine, "embedding", spec),
         )
+        failures: dict[str, int] = {}
+        retention: dict[str, Any] = {}
+
+        async def expire() -> None:
+            now = utcnow()
+            deleted = await store.expire(now - timedelta(days=w.retention_days))
+            retention.update(at=now.isoformat(), embeddings_deleted=deleted)
+            metrics.purged("embeddings", deleted)
+            _log.info("embedding_retention_applied", **retention)
+
         base_status = runtime.status
         return dataclasses.replace(
             runtime,
+            background=[
+                *runtime.background,
+                every(w.retention_interval_s, "retention", expire, failures),
+            ],
             status=lambda: {
                 **base_status(),
+                "retention": dict(retention) or None,
+                "job_failures": dict(failures),
                 "vector_store": {
                     "collection": store.collection,
                     "dimension": (

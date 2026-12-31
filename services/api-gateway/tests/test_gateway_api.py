@@ -495,6 +495,35 @@ def test_role_and_payload_rules_apply(api: Api, keys: dict[str, str]) -> None:
     assert api.h.backend.on("content.audit") == []
 
 
+def test_a_lost_broker_is_answered_with_503_instead_of_silence() -> None:
+    h = Harness(publish_timeout_s=0.05)
+    ingest = h.key("in", {"ingest"})
+    auditor = h.key("aud", {"read", "audit"}, "auditor")
+    d = make_decision("block")
+    h.audit.add_decision(d)
+    with TestClient(h.app()) as client:
+        h.backend.down = True
+        answer = client.post(
+            "/v1/ingest", headers={"X-API-Key": ingest}, json={"text": "x"}
+        )
+        assert answer.status_code == 503
+        answer = client.post(
+            "/v1/reviews",
+            headers={"X-API-Key": auditor},
+            json={
+                "decision_event_id": str(d.event_id),
+                "action": "confirm",
+                "expected_review_id": None,
+            },
+        )
+        assert answer.status_code == 503
+        assert h.audit.reviews.get(d.event_id, []) == []
+        assert client.get("/readyz").status_code == 503
+        # Reading still works.
+        queue = client.get("/v1/queue", headers={"X-API-Key": auditor})
+        assert queue.status_code == 200
+
+
 def test_a_failed_audit_publish_records_nothing(
     api: Api, keys: dict[str, str]
 ) -> None:

@@ -60,7 +60,7 @@ def _fetch_from_registry(spec: ModelSpec) -> Path:
     cache = os.environ.get("HF_HOME")
     if not tracking_uri or not cache:
         raise RuntimeError(
-            f"{spec.uri} needs MLFLOW_TRACKING_URI (the registyr) and "
+            f"{spec.uri} needs MLFLOW_TRACKING_URI (the registry) and "
             "HF_HOME (the model cache)"
         )
     assert spec.revision is not None  # enforced by ModelSpec
@@ -87,7 +87,7 @@ def route_library_logs_to_root() -> None:
 
     Both libraries attach their own stderr handler, so every record would be
     printed twice: once raw and once as JSON via propagation (rule 10 wants
-    JSON only). Idempotent; call ofter the libraries are imported.
+    JSON only). Idempotent; call after the libraries are imported.
     """
     from transformers.utils import logging as transformers_logging
 

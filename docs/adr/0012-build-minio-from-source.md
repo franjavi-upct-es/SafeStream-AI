@@ -1,6 +1,6 @@
 # ADR-0012: Build MinIO from upstream source for local development
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-09
 - **Related:** ADR-0003; ARCHITECTURE.md §3, §10;
   `infra/docker/minio/Dockerfile`

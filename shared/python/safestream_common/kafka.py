@@ -16,6 +16,7 @@ without a broker. The consumer side lives in `safestream_common.consumer`.
 
 from __future__ import annotations
 
+import asyncio
 import ssl
 from typing import Any, Protocol, Self
 
@@ -103,22 +104,47 @@ class ContractProducer:
     async def __aexit__(self, *_exc: object) -> None:
         await self.stop()
 
+    async def broker_reachable(self, timeout_s: float = 2.0) -> bool:
+        """Whether a broker answers now.
+
+        Asks for fresh metadata, because the client keeps using what it knew
+        while the broker is down.
+        """
+        client = getattr(self._backend, "client", None)
+        if client is None:  # an in-memory backend
+            return True
+        try:
+            return bool(
+                await asyncio.wait_for(
+                    client.force_metadata_update(), timeout_s
+                )
+            )
+        except Exception:
+            return False
+
     async def topic_ready(self, topic: str) -> bool:
         """Readiness probe: started, broker reachable and `topic` exists.
 
         Fetches metadata, so it fails when the broker is down or the topic
         was never created (auto-creation is disabled by design).
         """
-        if not self._started:
+        if not self._started or not await self.broker_reachable():
             return False
         partitions = await self._backend.partitions_for(topic)
         return bool(partitions)
 
-    async def publish(self, topic: str, event: Contract) -> None:
+    async def publish(
+        self, topic: str, event: Contract, *, timeout_s: float | None = None
+    ) -> None:
         """Validate and publish `event` to `topic`.
 
         Raises `ContractViolation` without sending anything if the event does
         not satisfy its schema.
+
+        While the broker is down, the idempotent producer retries for ever.
+        That suits a consumer, which has nothing better to do, but not
+        somebody waiting for an answer: with `timeout_s` it raises
+        `TimeoutError`. The message may still be delivered afterwards.
         """
         payload = event.to_json_bytes()
         validate_document(event.SCHEMA_NAME, event.to_document())
@@ -138,9 +164,10 @@ class ContractProducer:
             },
         ):
             headers = inject_kafka_headers(contract_headers(event))
-            await self._backend.send_and_wait(
-                topic, value=payload, key=key, headers=headers
-            )
+            async with asyncio.timeout(timeout_s):
+                await self._backend.send_and_wait(
+                    topic, value=payload, key=key, headers=headers
+                )
         metrics.published(topic)
 
 

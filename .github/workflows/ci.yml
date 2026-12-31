@@ -136,12 +136,17 @@ jobs:
           rm .env
           ! docker compose config --quiet 2>/dev/null
 
+      # GitHub's runners ship shellcheck; the act runner image does not.
+      - name: Install shellcheck (act only)
+        if: env.ACT
+        run: command -v shellcheck || (sudo apt-get update && sudo apt-get install -y shellcheck)
+
       - name: Shellcheck
         run: shellcheck infra/scripts/*.sh
 
   # -----------------------------------------------------------------------
   # Integration: bring core, ml and observability up from scratch and run
-  # every integration test (Phases 1-5). The producer reads a generated
+  # every integration test (Phases 1-6). The producer reads a generated
   # Jigsaw-format CSV and the workers serve tiny random models, so nothing is
   # downloaded and no dataset or weights are committed.
   # -----------------------------------------------------------------------
@@ -215,6 +220,15 @@ jobs:
           docker compose run --rm -T redpanda-init
           docker compose run --rm -T minio-init
           docker compose run --rm -T db-migrate
+
+      # The runner and the tiny models prove nothing about capacity. This
+      # checks that the load test itself works and that nothing gets lost.
+      - name: Load test (short)
+        run: |
+          status=0
+          make load-test LOAD_ARGS="--rates 2 --target 2 --duration 30 --warm-up 5 --viewers 5" || status=$?
+          cat data/load/*.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Latency report
         run: |

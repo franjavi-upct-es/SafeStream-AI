@@ -14,6 +14,10 @@ reviewer's `final_decision` when one overturns it (content.audit). Once a
 point is reviewed (confirmed or overturned) a redelivered machine verdict no
 longer changes it, so neighbours reflect human judgement (ADR-0018).
 
+Points do not live for ever (ADR-0023): `expire` deletes the ones that are
+too old, except sanctioned ones, which the semantic override compares new
+items with.
+
 Only embedding-worker writes (read-write key). Readers such as the
 api-gateway connect with Qdrant's read-only key, so a bug there cannot
 change the index.
@@ -284,6 +288,38 @@ class VectorStore:
             ),
             wait=True,
         )
+
+    async def expire(self, older_than: datetime) -> int:
+        """Delete points created before `older_than`, unless sanctioned.
+
+        "Sanctioned" is the verdict in force, so an item a reviewer allowed
+        goes, and one a reviewer blocked stays. Points still `pending` go
+        too: their text is gone, nobody will judge them any more. Returns
+        how many were deleted; running it again deletes nothing new.
+        """
+        expired = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="created_at", range=models.DatetimeRange(lt=older_than)
+                )
+            ],
+            must_not=[
+                models.FieldCondition(
+                    key="decision",
+                    match=models.MatchAny(any=[str(d) for d in SANCTIONED]),
+                )
+            ],
+        )
+        found = await self._client.count(
+            self.collection, count_filter=expired, exact=True
+        )
+        if found.count:
+            await self._client.delete(
+                self.collection,
+                points_selector=models.FilterSelector(filter=expired),
+                wait=True,
+            )
+        return found.count
 
     # -- reads ---------------------------------------------------------------------------
 

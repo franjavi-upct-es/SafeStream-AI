@@ -88,7 +88,7 @@ def app_settings(
     tested on its own below.
     """
     env("POSTGRES_ROLE_PASSWORD_NLP_WORKER")
-    assert asyncio.run(migrate(owner, roles, RETENTION)) == "0004"
+    assert asyncio.run(migrate(owner, roles, RETENTION)) == "0005"
     return owner
 
 
@@ -123,8 +123,8 @@ def test_migrate_is_idempotent_and_schema_matches_models(
     roles: RoleSettings,
     app_settings: DatabaseSettings,
 ) -> None:
-    assert asyncio.run(migrate(owner, roles, RETENTION)) == "0004"
-    assert asyncio.run(current(owner)) == "0004"
+    assert asyncio.run(migrate(owner, roles, RETENTION)) == "0005"
+    assert asyncio.run(current(owner)) == "0005"
     assert asyncio.run(check(owner)) == []
 
 

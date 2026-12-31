@@ -135,6 +135,8 @@ decisions = Table(
     ),
     Index("ix_decisions_content_id", "content_id"),
     Index("ix_decisions_decided_at", "decided_at"),
+    # The review queue and its counters look for one verdict in a time range.
+    Index("ix_decisions_decision_decided_at", "decision", "decided_at"),
 )
 
 # Working state of the join: content revisions still waiting for required

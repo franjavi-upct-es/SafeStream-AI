@@ -9,9 +9,7 @@ One consumer stores `content.ground_truth`; two background loops check the
 models and apply retention.
 """
 
-import asyncio
-import contextlib
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -40,6 +38,7 @@ from safestream_common.worker_app import (
     CONNECT_POLICY,
     WorkerRuntime,
     create_worker_app,
+    every,
     start_consumer,
 )
 from safestream_db.mlops import GroundTruthRepository, MonitorRepository
@@ -71,34 +70,6 @@ def postgres_stores(settings: AppSettings) -> Stores:
         ping=monitor.ping,
         close=engine.dispose,
     )
-
-
-Loop = Callable[[asyncio.Event], Coroutine[Any, Any, None]]
-
-
-def every(
-    interval_s: float,
-    name: str,
-    step: Callable[[], Awaitable[Any]],
-    failures: dict[str, int],
-) -> Loop:
-    """A loop running `step` now and then every `interval_s` until stopped.
-
-    A failed step is logged and tried again next time: neither job may take
-    the service, and with it the other job, down.
-    """
-
-    async def loop(stop: asyncio.Event) -> None:
-        while not stop.is_set():
-            try:
-                await step()
-            except Exception:
-                failures[name] = failures.get(name, 0) + 1
-                _log.error("job_failed", job=name, exc_info=True)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=interval_s)
-
-    return loop
 
 
 def create_app(

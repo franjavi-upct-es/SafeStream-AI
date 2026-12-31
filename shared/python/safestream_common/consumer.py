@@ -9,11 +9,16 @@ Every SafeStream consumer is a `ContractConsumer`. For each record it:
 3. calls the handler, retrying transient failures with backoff;
 4. dead-letters the record when the handler raises `PermanentError` or the
    retries are exhausted, keeping the original bytes and headers;
-5. commits offsets only after every record of the batch was handled or
-   dead-lettered.
+5. commits a partition's offset only after every record before it was handled
+   or dead-lettered.
+
+Records of one partition are handled in order. Those of different partitions
+may be handled at the same time, up to `concurrency` partitions (ADR-0024):
+the key is the content id, so everything about one item stays in order within
+a topic.
 
 Delivery is therefore at-least-once: a crash before the commit replays the
-batch, so handlers must be idempotent (they deduplicate on `idempotency_key`).
+records, so handlers must be idempotent (they deduplicate on `idempotency_key`).
 If the DLQ itself cannot be written, the loop stops without committing rather
 than drop a message.
 """
@@ -23,7 +28,7 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Set
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import UUID
@@ -54,6 +59,8 @@ from safestream_common.tracing import extract_kafka_context
 _log = get_logger(__name__)
 
 _ERROR_TYPE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+# How long to wait for new records while some partitions are still at work.
+BUSY_POLL_MS = 50
 DLQ_PUBLISH_POLICY = RetryPolicy(attempts=8, base_delay_s=0.5, max_delay_s=10.0)
 KAFKA_TRANSIENT: tuple[type[BaseException], ...] = (
     KafkaError,
@@ -100,7 +107,9 @@ class ConsumerBackend(Protocol):
         max_records: int | None = None,
     ) -> Mapping[TopicPartition, list[Record]]: ...
 
-    async def commit(self) -> None: ...
+    def assignment(self) -> Set[TopicPartition]: ...
+
+    async def commit(self, offsets: dict[TopicPartition, int]) -> None: ...
 
 
 Handler = Callable[[Any, Record], Awaitable[None]]
@@ -161,6 +170,7 @@ class ContractConsumer[C: Contract]:
         retry_on: tuple[type[BaseException], ...] = (Exception,),
         poll_timeout_ms: int = 1_000,
         max_records: int = 50,
+        concurrency: int = 1,
         stall_after_s: float = 60.0,
         tracer: Tracer | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -185,6 +195,9 @@ class ContractConsumer[C: Contract]:
         self._retry_on = retry_on
         self._poll_timeout_ms = poll_timeout_ms
         self._max_records = max_records
+        self._concurrency = concurrency
+        # When each partition at work last started a record.
+        self._working: dict[TopicPartition, float] = {}
         self._stall_after_s = stall_after_s
         self._tracer = tracer or trace.get_tracer(__name__)
         self._sleep = sleep
@@ -205,60 +218,121 @@ class ContractConsumer[C: Contract]:
             self._started = False
 
     def ready(self) -> bool:
-        """Started and the poll loop completed a poll recently."""
+        """Started, polling, and no record stuck in its handler."""
         last = self.stats.last_poll_at
-        return (
-            self._started
-            and last is not None
-            and self._clock() - last < self._stall_after_s
-        )
+        if not self._started or last is None:
+            return False
+        oldest = min([last, *self._working.values()])
+        return self._clock() - oldest < self._stall_after_s
 
     async def run(self, stop: asyncio.Event) -> None:
+        """Poll until `stop`, then finish the records in hand and return.
+
+        Every partition that delivers records gets a task, and at most
+        `concurrency` of them work at once. Only partitions without a task are
+        polled, so records of one partition never run side by side, and a slow
+        record holds up its own partition but not the others.
+        """
         _log.info("consumer_started", group_id=self._group_id)
-        while not stop.is_set():
-            batch = await self._backend.getmany(
-                timeout_ms=self._poll_timeout_ms, max_records=self._max_records
-            )
-            self.stats.last_poll_at = self._clock()
-            records = [r for partition in batch.values() for r in partition]
-            for record in records:
-                await self.process(record)
-            self._report_lag(batch)
-            if records:
-                await self._commit()
+        slots = asyncio.Semaphore(self._concurrency)
+        busy: dict[TopicPartition, asyncio.Task[None]] = {}
+        try:
+            while not stop.is_set():
+                idle = self._backend.assignment() - busy.keys()
+                if busy and not idle:
+                    await asyncio.wait(
+                        busy.values(),
+                        timeout=self._poll_timeout_ms / 1000,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                else:
+                    # A partition that finishes meanwhile is polled again only
+                    # after this call, hence the short timeout.
+                    batch = await self._backend.getmany(
+                        *idle,
+                        timeout_ms=(
+                            min(BUSY_POLL_MS, self._poll_timeout_ms)
+                            if busy
+                            else self._poll_timeout_ms
+                        ),
+                        max_records=self._max_records,
+                    )
+                    for partition, records in batch.items():
+                        if records:
+                            self._working[partition] = self._clock()
+                            busy[partition] = asyncio.create_task(
+                                self._work(partition, records, slots, stop)
+                            )
+                self.stats.last_poll_at = self._clock()
+                self._reap(busy)
+            if busy:
+                await asyncio.wait(busy.values())
+                self._reap(busy)
+        finally:
+            # Reached with tasks left only when one of them failed (a DLQ
+            # outage) or the loop was cancelled: what they have not committed
+            # is replayed.
+            for task in busy.values():
+                task.cancel()
+            await asyncio.gather(*busy.values(), return_exceptions=True)
+            self._working.clear()
         _log.info("consumer_stopped", **self.stats.as_dict())
 
-    def _report_lag(self, batch: Mapping[TopicPartition, list[Record]]) -> None:
-        """Records still waiting on each partition this batch touched.
+    def _reap(self, busy: dict[TopicPartition, asyncio.Task[None]]) -> None:
+        """Forget finished partitions; raise what one of them raised."""
+        for partition in [p for p, task in busy.items() if task.done()]:
+            task = busy.pop(partition)
+            self._working.pop(partition, None)
+            task.result()
+
+    async def _work(
+        self,
+        partition: TopicPartition,
+        records: list[Record],
+        slots: asyncio.Semaphore,
+        stop: asyncio.Event,
+    ) -> None:
+        """Handle one partition's records in order, then commit them."""
+        async with slots:
+            done: Record | None = None
+            for record in records:
+                self._working[partition] = self._clock()
+                await self.process(record)
+                done = record
+                if stop.is_set():
+                    break  # shutting down: commit what is done, leave the rest
+            assert done is not None
+            self._report_lag(partition, done)
+            await self._commit(partition, done.offset + 1)
+
+    def _report_lag(self, partition: TopicPartition, last: Record) -> None:
+        """Records still waiting on a partition after `last`.
 
         The broker returns the high-water mark with every fetch, so this
-        costs no extra request. Partitions are read when they deliver
-        records; one that is caught up last reported a lag of 0.
+        costs no extra request. A partition that is caught up last reported a
+        lag of 0.
         """
         highwater = getattr(self._backend, "highwater", None)
         if highwater is None:
             return
-        for partition, records in batch.items():
-            if not records:
-                continue
-            try:
-                end = highwater(partition)
-            except Exception:  # partition revoked meanwhile
-                continue
-            if end is not None:
-                metrics.consumer_lag(
-                    partition.topic,
-                    partition.partition,
-                    self._group_id,
-                    max(end - records[-1].offset - 1, 0),
-                )
-
-    async def _commit(self) -> None:
         try:
-            await self._backend.commit()
+            end = highwater(partition)
+        except Exception:  # partition revoked meanwhile
+            return
+        if end is not None:
+            metrics.consumer_lag(
+                partition.topic,
+                partition.partition,
+                self._group_id,
+                max(end - last.offset - 1, 0),
+            )
+
+    async def _commit(self, partition: TopicPartition, offset: int) -> None:
+        try:
+            await self._backend.commit({partition: offset})
             self.stats.commits += 1
         except (CommitFailedError, KafkaError) as exc:
-            # A rebalance took the partitions away; the new owner replays
+            # A rebalance took the partition away; the new owner replays
             # from the last commit and idempotent handlers absorb it.
             _log.warning("commit_failed", error=f"{type(exc).__name__}: {exc}")
 

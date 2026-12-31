@@ -1,10 +1,13 @@
 # services/api-gateway/api_gateway/keys.py
-"""Create an API key and the matching `GATEWAY_API_KEYS` entry.
+"""Manage API clients in PostgreSQL (`make api-key`, `make api-keys`).
 
-    uv run python -m api_gateway.keys --name ui --scopes read
+    python -m api_gateway.keys create --name ui-fran --scopes read+audit \\
+        --role auditor [--rate-limit 600] [--expires-days 90]
+    python -m api_gateway.keys list
+    python -m api_gateway.keys revoke --name ui-fran
 
-Prints the key (give it to the client, store it nowhere else) and the entry
-to append to `GATEWAY_API_KEYS` in `.env`.
+`create` prints the key once: give it to its owner and store it nowhere
+else. Uses the POSTGRES_* settings (the application role suffices).
 """
 
 import argparse

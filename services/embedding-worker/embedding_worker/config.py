@@ -35,6 +35,10 @@ class WorkerSettings(BaseSettings):
     # Report neighbours from the similarity up; the policy's own
     # `semantic_override.min_similarity` decides whether one escalates.
     neighbour_min_similarity: float = Field(default=0.80, gt=0.0, le=1.0)
+    # Points older than this are deleted unless sanctioned (ADR-0023). Compose
+    # passes RETENTION_CONTENT_DAYS: a vector does not outlive its text.
+    retention_days: int = Field(ge=1)
+    retention_interval_s: float = Field(default=3600.0, gt=0)
     # Bearer token for POST /v1/embed (internal callers such as api-gateway).
     embed_token: SecretStr = Field(min_length=24)
     embed_max_texts: int = Field(default=16, ge=1, le=256)

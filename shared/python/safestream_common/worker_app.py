@@ -19,6 +19,7 @@ If preparation or the loop crashes, readiness fails and, with
 # runtime (v1 hardening learning).
 
 import asyncio
+import contextlib
 import os
 import signal
 from collections.abc import (
@@ -76,6 +77,34 @@ _log = get_logger(__name__)
 CONNECT_POLICY = RetryPolicy(attempts=10, base_delay_s=0.5, max_delay_s=5.0)
 
 
+Loop = Callable[[asyncio.Event], Coroutine[Any, Any, None]]
+
+
+def every(
+    interval_s: float,
+    name: str,
+    step: Callable[[], Awaitable[Any]],
+    failures: dict[str, int],
+) -> Loop:
+    """A loop running `step` now and then every `interval_s` until stopped.
+
+    A failed step is logged, counted in `failures` and tried again next time:
+    a housekeeping job must not take the service down.
+    """
+
+    async def loop(stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await step()
+            except Exception:
+                failures[name] = failures.get(name, 0) + 1
+                _log.error("job_failed", job=name, exc_info=True)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=interval_s)
+
+    return loop
+
+
 @dataclass
 class WorkerRuntime:
     consumer: ContractConsumer[Any]
@@ -88,9 +117,7 @@ class WorkerRuntime:
         default_factory=dict
     )
     # Long-running loops started after `prepare` (e.g. a timeout sweeper).
-    background: Sequence[
-        Callable[[asyncio.Event], Coroutine[Any, Any, None]]
-    ] = ()
+    background: Sequence[Loop] = ()
 
 
 Setup = Callable[[Tracer], Awaitable[WorkerRuntime]]
@@ -132,6 +159,7 @@ async def start_consumer(
         ),
         poll_timeout_ms=settings.poll_timeout_ms,
         max_records=settings.max_poll_records,
+        concurrency=settings.concurrency,
         stall_after_s=settings.stall_after_s,
         tracer=tracer,
     )

@@ -127,7 +127,7 @@ class Hub:
                 del self._per_client[connection.principal.id]
 
     def relay(self, message: dict[str, Any]) -> None:
-        """Dispatch one Redis message, as the last span if its trace."""
+        """Dispatch one Redis message, as the last span of its trace."""
         parent = pop_trace(message)
         kind = str(message.get("type"))
         with self._tracer.start_as_current_span(
@@ -161,7 +161,7 @@ class Hub:
                     self.subscribed.set()
                     delay = 0.5
                     async for _, message in messages:
-                        self.dispatch(message)
+                        self.relay(message)
                         if stop.is_set():
                             break
             except asyncio.CancelledError:

@@ -1,7 +1,7 @@
 # SafeStream AI Architecture — Next Version
 
 **Version:** v2.0-next  
-**Status:** Implemented through Phase 5  
+**Status:** Release candidate 2.0.0-rc.1 (Phases 1–6)  
 **Scope:** Local Docker Compose development, production-ready service
 boundaries, omnichannel text/image moderation.
 
@@ -200,8 +200,10 @@ Reliability rules:
 - Partition by `content_id`.
 - Producers validate against the schema before sending; invalid events never
   reach Kafka.
-- Consumers commit offsets manually after the batch is handled or dead-lettered:
-  at-least-once delivery (ADR-0014).
+- Consumers commit a partition's offset manually once its records are handled or
+  dead-lettered: at-least-once delivery (ADR-0014).
+- A consumer works on up to `KAFKA_CONSUMER_CONCURRENCY` partitions at once, and
+  on the records of each one in order (ADR-0024).
 - Consumer idempotency by `idempotency_key`; inference results by
   `(idempotency_key, worker)`, enforced by a unique constraint in
   `model_results`. A redelivered event re-publishes the stored result without
@@ -211,6 +213,8 @@ Reliability rules:
   immediately when undecodable or permanently invalid (e.g. missing media),
   after the retries otherwise. If the DLQ itself is unavailable the consumer
   stops without committing, so nothing is lost.
+- `make dlq-replay` sends dead letters back to their topic with a
+  `replayed_from` header (`docs/runbooks/dlq-replay.md`).
 - Decision engine waits for the required results with a configurable timeout;
   incomplete events are marked `review_required`. Late results never revise a
   verdict; `decisions` is unique per `idempotency_key`, so redeliveries
@@ -315,7 +319,9 @@ which mlops-worker may call but not alter.
 `content_type`, `policy_version`, `model_version`. Once `reviewed` is set, a
 redelivered machine verdict no longer changes the point. The text itself is
 never stored there. embedding-worker holds the read-write key; readers use
-Qdrant's read-only key. Every query filters on `model_version`.
+Qdrant's read-only key. Every query filters on `model_version`. Points older
+than `RETENTION_CONTENT_DAYS` are deleted by embedding-worker unless their
+verdict in force is `block` or `review_required` (ADR-0023).
 
 **MinIO buckets:** `raw-media` and `quarantine` (objects expire after
 `RETENTION_CONTENT_DAYS`), `exports`, and `mlflow` (model artifacts).
@@ -490,37 +496,41 @@ Full records live in [`docs/adr/`](docs/adr/README.md).
   ([ADR-0007](docs/adr/0007-remove-v1-legacy-code.md))
 - **ADR-0008:** Grafana Tempo is the trace backend.
   ([ADR-0008](docs/adr/0008-trace-backend-grafana-tempo.md))
-- **ADR-0009 (proposed):** Ground truth travels on `content.ground_truth`.
+- **ADR-0009:** Ground truth travels on `content.ground_truth`.
   ([ADR-0009](docs/adr/0009-ground-truth-topic.md))
-- **ADR-0010 (proposed):** Synthetic images locally; real datasets mounted at
-  runtime. ([ADR-0010](docs/adr/0010-synthetic-image-fixtures.md))
-- **ADR-0011 (proposed):** JSON Schema is the contract source of truth.
+- **ADR-0010:** Synthetic images locally; real datasets mounted at runtime.
+  ([ADR-0010](docs/adr/0010-synthetic-image-fixtures.md))
+- **ADR-0011:** JSON Schema is the contract source of truth.
   ([ADR-0011](docs/adr/0011-json-schema-contracts.md))
-- **ADR-0012 (proposed):** Build MinIO from upstream source for local use.
+- **ADR-0012:** Build MinIO from upstream source for local use.
   ([ADR-0012](docs/adr/0012-build-minio-from-source.md))
-- **ADR-0013 (proposed):** Config-driven Hugging Face models with pinned
-  pretrained defaults. ([ADR-0013](docs/adr/0013-model-baseline-and-serving.md))
-- **ADR-0014 (proposed):** At-least-once consumers, Postgres-backed idempotency,
-  immutable results.
+- **ADR-0013:** Config-driven Hugging Face models with pinned pretrained
+  defaults. ([ADR-0013](docs/adr/0013-model-baseline-and-serving.md))
+- **ADR-0014:** At-least-once consumers, Postgres-backed idempotency, immutable
+  results.
   ([ADR-0014](docs/adr/0014-consumer-semantics-and-result-persistence.md))
-- **ADR-0015 (proposed):** The decision engine joins results in PostgreSQL and
-  applies a versioned, hash-checked policy:
+- **ADR-0015:** The decision engine joins results in PostgreSQL and applies a
+  versioned, hash-checked policy:
   ([ADR-0015](docs/adr/0015-decision-join-and-policy.md))
-- **ADR-0016 (proposed):** Embeddings in Qdrant with a single writer; semantic
-  search through an early api-gateway.
+- **ADR-0016:** Embeddings in Qdrant with a single writer; semantic search
+  through an early api-gateway.
   ([ADR-0016](docs/adr/0016-embeddings-and-semantic-search.md))
-- **ADR-0017 (proposed):** The api-gateway is the only public edge: API keys in
-  PostgreSQL, Redis rate limits, live stream over Redis pub/sub.
+- **ADR-0017:** The api-gateway is the only public edge: API keys in PostgreSQL,
+  Redis rate limits, live stream over Redis pub/sub.
   ([ADR-0017](docs/adr/0017-gateway-edge-auth-and-live-stream.md))
-- **ADR-0018 (proposed):** Append-only human reviews with linear history;
-  overturns flow back into Qdrant.
-  ([ADR-0018](docs/adr/0018-human-review-model.md))
-- **ADR-0019 (proposed):** Same-origin React UI, keyboard-first triage,
-  occlusion highlighting. ([ADR-0019](docs/adr/0019-triage-ui.md))
-- **ADR-0020 (proposed):** Telemetry leaves through one OTLP endpoint and never
-  carries content. ([ADR-0020](docs/adr/0020-telemetry-pipeline.md))
-- **ADR-0021 (proposed):** Model lineage, drift monitoring and gated promotion;
-  promoting never deploys.
+- **ADR-0018:** Append-only human reviews with linear history; overturns flow
+  back into Qdrant. ([ADR-0018](docs/adr/0018-human-review-model.md))
+- **ADR-0019:** Same-origin React UI, keyboard-first triage, occlusion
+  highlighting. ([ADR-0019](docs/adr/0019-triage-ui.md))
+- **ADR-0020:** Telemetry leaves through one OTLP endpoint and never carries
+  content. ([ADR-0020](docs/adr/0020-telemetry-pipeline.md))
+- **ADR-0021:** Model lineage, drift monitoring and gated promotion; promoting
+  never deploys.
   ([ADR-0021](docs/adr/0021-model-lineage-monitoring-and-registry.md))
-- **ADR-0022 (proposed):** One identity per service, data retention and PII
-  redaction. ([ADR-0022](docs/adr/0022-least-privilege-and-data-retention.md))
+- **ADR-0022:** One identity per service, data retention and PII redaction.
+  ([ADR-0022](docs/adr/0022-least-privilege-and-data-retention.md))
+- **ADR-0023:** Embeddings expire with their text, unless they are sanctioned.
+  ([ADR-0023](docs/adr/0023-embedding-expiry.md))
+- **ADR-0024:** Consumers work on several partitions at once; load tests go
+  through the public API.
+  ([ADR-0024](docs/adr/0024-capacity-and-load-testing.md))

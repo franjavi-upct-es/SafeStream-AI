@@ -64,12 +64,16 @@ build: env-check ## Build the images Compose needs
 image-check: env-check ## Verify built images contain the checked-out code
 	set -a && . ./.env && set +a && infra/scripts/check-image-sources.sh
 
+.PHONY: prepare-data
+prepare-data: ## Create local data directories as the current user before Docker starts
+	mkdir -p data/models data/jigsaw
+
 .PHONY: up
-up: env-check ## Start COMPOSE_PROFILES (core by default) and wait until healthy
+up: env-check prepare-data ## Start COMPOSE_PROFILES (core by default) and wait until healthy
 	docker compose up --detach --build --wait --wait-timeout 300
 
 .PHONY: observability
-observability: env-check ## Everything plus Grafana, Prometheus, Loki, Tempo, MLflow
+observability: env-check prepare-data ## Everything plus Grafana, Prometheus, Loki, Tempo, MLflow
 	COMPOSE_PROFILES=core,ml,observability OTEL_ENABLED=true \
 	  docker compose up --detach --build --wait --wait-timeout 600
 
@@ -97,6 +101,43 @@ smoke: env-check ## Integration tests against the running stack
 .PHONY: latency
 latency: env-check ## p50/p95/p99 latency report from model_results
 	set -a && . ./.env && set +a && $(UV) run python tests/load/latency_report.py
+
+# Dead letters (docs/runbooks/dlq-replay.md). Runs as the Kafka superuser: it
+# is the operator's tool, not a service.
+DLQ = set -a && . ./.env && set +a && \
+  KAFKA_BOOTSTRAP_SERVERS="$${REDPANDA_EXTERNAL_ADVERTISED_HOST}:$${REDPANDA_KAFKA_HOST_PORT}" \
+  KAFKA_CLIENT_ID=dlq-tool KAFKA_SASL_USERNAME=safestream-admin \
+  KAFKA_SASL_PASSWORD="$${KAFKA_ADMIN_PASSWORD}" \
+  $(UV) run python -m safestream_common.dlq
+
+.PHONY: dlq
+dlq: env-check ## List the dead letters (no user content)
+	@$(DLQ) list
+
+.PHONY: dlq-show
+dlq-show: env-check ## One dead letter with its content: make dlq-show EVENT=<event id>
+	@test -n "$(EVENT)" || { echo "usage: make dlq-show EVENT=<event id>" >&2; exit 1; }
+	@$(DLQ) show "$(EVENT)"
+
+.PHONY: dlq-replay
+dlq-replay: env-check ## Send dead letters back: make dlq-replay ARGS="--error-type retries_exhausted --yes"
+	@test -n "$(ARGS)" || { echo "usage: make dlq-replay ARGS=\"--event-id <id> | --error-type <type> | --service <name> | --topic <topic> [--yes]\"" >&2; exit 1; }
+	@$(DLQ) replay $(ARGS)
+
+# The demo producer is paused meanwhile: it would compete for the models.
+# Uses the Jigsaw texts when data/jigsaw/train.csv exists.
+LOAD_TEXTS ?= data/jigsaw/train.csv
+LOAD_ARGS ?=
+.PHONY: load-test
+load-test: env-check ## Load test against the SLOs; report in data/load/ (LOAD_ARGS="--rates 5,10")
+	@set -a && . ./.env && set +a; \
+	running="$$(docker compose ps --status running --quiet ingestion-producer)"; \
+	if [ -n "$$running" ]; then \
+	  trap 'docker compose start ingestion-producer' EXIT; \
+	  docker compose stop ingestion-producer; \
+	fi; \
+	$(UV) run python tests/load/load_test.py \
+	  $(if $(wildcard $(LOAD_TEXTS)),--texts $(LOAD_TEXTS)) $(LOAD_ARGS)
 
 # API clients live in PostgreSQL; the commands run inside the api-gateway
 # container, with its (application role) credentials.

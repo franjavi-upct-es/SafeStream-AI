@@ -1,6 +1,6 @@
 # ADR-0016: Embeddings in Qdrant with a single writer; search through an early api-gateway
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-16
 - **Related:** ADR-0002, ADR-0013, ADR-0015; ARCHITECTURE.md §4, §7, §8;
   `services/embedding-worker`, `services/api-gateway`, `shared/vectors`,

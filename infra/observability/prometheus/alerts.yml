@@ -29,7 +29,7 @@ groups:
         for: 5m
         labels: { severity: warning }
         annotations:
-          summary: "{{ $labels.group }} has over 500 records waiting on {{ $labels.topic }}."
+          summary: '{{ $labels.group }} has over 500 records waiting on {{ $labels.topic }}.'
 
       - alert: MessagesAreDeadLettered
         # The second half catches the first failure ever: increase() needs two
@@ -41,7 +41,7 @@ groups:
                   unless safestream_kafka_dead_lettered_total offset 10m))
         labels: { severity: warning }
         annotations:
-          summary: "Records from {{ $labels.topic }} went to the DLQ ({{ $labels.error_type }})."
+          summary: 'Records from {{ $labels.topic }} went to the DLQ ({{ $labels.error_type }}).'
 
       - alert: DecisionsLackModelResults
         expr: |
@@ -59,7 +59,7 @@ groups:
         for: 5m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.job }} was publishing events within the last hour and no longer reports."
+          summary: '{{ $labels.job }} was publishing events within the last hour and no longer reports.'
 
   - name: models
     rules:
@@ -67,15 +67,16 @@ groups:
         expr: safestream_model_recommendation == 2
         labels: { severity: warning }
         annotations:
-          summary: "{{ $labels.worker }} model {{ $labels.version }} drifted or performs below its floor."
+          summary: '{{ $labels.worker }} model {{ $labels.version }} drifted or performs below its floor.'
 
   - name: privacy
     rules:
       - alert: RetentionIsNotRunning
         expr: |
-          absent(safestream_retention_purged_total)
+          (absent(safestream_retention_purged_total{table="content_events"})
+            or absent(safestream_retention_purged_total{table="embeddings"}))
             and on () count(safestream_kafka_published_total) > 0
         for: 2h
         labels: { severity: critical }
         annotations:
-          summary: mlops-worker has not applied the retention policy for two hours.
+          summary: '{{ $labels.table }} has not been purged for two hours (mlops-worker or embedding-worker).'

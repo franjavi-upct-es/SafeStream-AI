@@ -427,6 +427,7 @@ services:
       KAFKA_SASL_USERNAME: decision-engine
       KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_DECISION_ENGINE:?}
       KAFKA_CONSUMER_GROUP_ID: decision-engine
+      KAFKA_CONSUMER_CONCURRENCY: ${ENGINE_CONCURRENCY:?}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: '5432'
       POSTGRES_DB: ${POSTGRES_DB:?}
@@ -592,6 +593,7 @@ services:
       SERVICE_NAME: nlp-worker
       KAFKA_CLIENT_ID: nlp-worker
       KAFKA_CONSUMER_GROUP_ID: nlp-worker
+      KAFKA_CONSUMER_CONCURRENCY: ${NLP_CONCURRENCY:?}
       KAFKA_SASL_USERNAME: nlp-worker
       KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_NLP_WORKER:?}
       POSTGRES_USER: safestream_nlp_worker
@@ -617,7 +619,7 @@ services:
       test: *python-readyz
     deploy:
       resources:
-        limits: { cpus: '2.0', memory: 2G }
+        limits: { cpus: '${NLP_WORKER_CPUS:?}', memory: 2G }
     logging: *logging
     restart: unless-stopped
 
@@ -639,6 +641,7 @@ services:
       SERVICE_NAME: cv-worker
       KAFKA_CLIENT_ID: cv-worker
       KAFKA_CONSUMER_GROUP_ID: cv-worker
+      KAFKA_CONSUMER_CONCURRENCY: ${CV_CONCURRENCY:?}
       KAFKA_SASL_USERNAME: cv-worker
       KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_CV_WORKER:?}
       POSTGRES_USER: safestream_cv_worker
@@ -658,7 +661,7 @@ services:
       test: *python-readyz
     deploy:
       resources:
-        limits: { cpus: '2.0', memory: 2G }
+        limits: { cpus: '${CV_WORKER_CPUS:?}', memory: 2G }
     logging: *logging
     restart: unless-stopped
 
@@ -684,6 +687,7 @@ services:
       SERVICE_NAME: embedding-worker
       KAFKA_CLIENT_ID: embedding-worker
       KAFKA_CONSUMER_GROUP_ID: embedding-worker
+      KAFKA_CONSUMER_CONCURRENCY: ${EMBEDDING_CONCURRENCY:?}
       KAFKA_SASL_USERNAME: embedding-worker
       KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD_EMBEDDING_WORKER:?}
       POSTGRES_USER: safestream_embedding_worker
@@ -691,6 +695,9 @@ services:
       WORKER_TORCH_THREADS: ${EMBEDDING_TORCH_THREADS:-}
       WORKER_EMBED_TOKEN: ${EMBEDDING_API_TOKEN:?}
       WORKER_NEIGHBOUR_MIN_SIMILARITY: ${EMBEDDING_NEIGHBOUR_MIN_SIMILARITY:?}
+      # Embeddings expire with the text they came from (ADR-0023).
+      WORKER_RETENTION_DAYS: ${RETENTION_CONTENT_DAYS:?}
+      WORKER_RETENTION_INTERVAL_S: ${EMBEDDING_RETENTION_INTERVAL_S:?}
       QDRANT_URL: http://qdrant:6333
       QDRANT_API_KEY: ${QDRANT_API_KEY:?}
     ports:
@@ -703,7 +710,7 @@ services:
       test: *python-readyz
     deploy:
       resources:
-        limits: { cpus: '2.0', memory: 2G }
+        limits: { cpus: '${EMBEDDING_WORKER_CPUS:?}', memory: 2G }
     logging: *logging
     restart: unless-stopped
 

@@ -1,6 +1,6 @@
 # ADR-0022: One identity per service, data retention and PII redaction
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-26
 - **Related:** ADR-0004, ADR-0009, ADR-0014, ADR-0016, ADR-0018; ARCHITECTURE.md
   §5, §7, §8; `docs/security-checklist.md`; `safestream_db.roles`,

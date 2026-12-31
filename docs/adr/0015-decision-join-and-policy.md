@@ -1,6 +1,6 @@
 # ADR-0015: Decision engine joins in PostgreSQL; versioned, hash-checked policy
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-16
 - **Related:** ADR-0004, ADR-0014; project rules 4, 6; ARCHITECTURE.md §4, §6,
   §7; `services/decision-engine`, `shared/config/policies.yaml`,

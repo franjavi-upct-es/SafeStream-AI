@@ -1,6 +1,6 @@
 # ADR-0020: Telemetry: one OTLP endpoint, three backends, no content
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-26
 - **Related:** ADR-0006, ADR-0008; ARCHITECTURE.md §9;
   `safestream_common.telemetry`, `safestream_common.metrics`,

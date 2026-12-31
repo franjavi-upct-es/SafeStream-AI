@@ -206,7 +206,8 @@ safestream-ai/
 │   │   │   ├── redaction.py                  ✅  Redactor hook + PatternRedactor
 │   │   │   ├── schemas.py                    ✅  contract models + validation + `check`
 │   │   │   ├── kafka.py                      ✅  ContractProducer + topic readiness
-│   │   │   ├── consumer.py                   ✅  ContractConsumer: retries, DLQ, commits
+│   │   │   ├── consumer.py                   ✅  ContractConsumer: concurrency, retries, DLQ, commits
+│   │   │   ├── dlq.py                        ✅  list and replay dead letters (`make dlq`)
 │   │   │   ├── inference.py                  ✅  idempotent InferenceHandler
 │   │   │   ├── worker_app.py                 ✅  worker HTTP shell, extra consumers, background loops
 │   │   │   ├── s3.py                         ✅  S3 client factory ([s3] extra)
@@ -229,15 +230,20 @@ safestream-ai/
 │   │   ├── test_phase5_observability.py      ✅  dashboards, traces, logs, alerts
 │   │   ├── test_phase5_mlops.py              ✅  lineage, model health, MLflow registry
 │   │   ├── test_phase5_security.py           ✅  Kafka ACLs, roles, PII, retention
+│   │   ├── test_phase6_operations.py         ✅  DLQ replay, model rollback, embedding expiry
 │   │   ├── stack.py                          ✅  shared helpers (env, Kafka, Postgres, API keys, HTTP)
 │   │   ├── test_db_results.py                ✅  migrations, repository, privileges
 │   │   └── make_jigsaw_csv.py                ✅  generated Jigsaw-format CSV
 │   └── load/                                 ✅
+│       ├── load_test.py                      ✅  load through the API and the live stream (ADR-0024)
+│       ├── load_report.py                    ✅  percentiles, SLO verdicts, Markdown
+│       ├── test_load_report.py               ✅
 │       └── latency_report.py                 ✅  p50/p95/p99 per worker and event-to-decision
 └── docs/
     ├── adr/                                  ✅  architecture decision records
     ├── security-checklist.md                 ✅  controls, how each is verified, what is open
-    ├── runbooks/
+    ├── runbooks/                             ✅  startup and sizing, incidents, DLQ replay, rollback
+    ├── releases/                             ✅  release notes
     └── api/
 ```
 

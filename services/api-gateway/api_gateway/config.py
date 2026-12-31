@@ -1,5 +1,6 @@
 # services/api-gateway/api_gateway/config.py
-"""api-gateway settings: shared settings plus `GATEWAY_*` and `EMBEDDING_*`."""
+"""api-gateway settings: shared settings plus `GATEWAY_*`, `EMBEDDING_*` and
+`EXPLAIN_*` (the internal worker endpoints)."""
 
 from dataclasses import dataclass
 from typing import Annotated
@@ -37,6 +38,8 @@ class GatewaySettings(BaseSettings):
     auth_cache_ttl_s: float = Field(default=30.0, ge=0, le=600)
     # Redis down: serve without limits (True) or refuse with 503 (False).
     rate_limit_fail_open: bool = True
+    # How long a request waits for Kafka before it gets a 503.
+    publish_timeout_s: float = Field(default=5.0, gt=0, le=60)
     search_default_limit: int = Field(default=10, ge=1, le=100)
     search_max_limit: int = Field(default=50, ge=1, le=100)
     search_max_query_chars: int = Field(default=1_000, ge=1, le=10_000)
