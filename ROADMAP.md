@@ -181,6 +181,7 @@ for images, without which the image model's quality is not measured.
       and run their commands against the stack.
 - [x] Prepare release candidate 2.0.0-rc.1 with
       [release notes](docs/releases/2.0.0-rc.1.md).
+- [x] Release [2.0.0](docs/releases/2.0.0.md).
 
 **Exit criteria (met):** load-test report accepted; DLQ replay tested; rollback
 tested; release notes and runbooks published. Checked by

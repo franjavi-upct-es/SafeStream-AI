@@ -1,7 +1,7 @@
-# SafeStream AI Architecture — Next Version
+# SafeStream AI Architecture
 
-**Version:** v2.0-next  
-**Status:** Release candidate 2.0.0-rc.1 (Phases 1–6)  
+**Version:** 2.0.0  
+**Status:** Released (Phases 1–6)  
 **Scope:** Local Docker Compose development, production-ready service
 boundaries, omnichannel text/image moderation.
 

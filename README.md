@@ -5,13 +5,12 @@ through a Kafka-compatible event backbone into specialised inference workers; a
 single decision engine turns their results into auditable verdicts that human
 reviewers can inspect, search semantically and correct.
 
-> **Status: v2 release candidate, 2.0.0-rc.1** (see
-> [the release notes](docs/releases/2.0.0-rc.1.md)). Content flows from the
-> producer or the API through the NLP, CV and embedding workers to one
-> reproducible verdict per item. Reviewers see verdicts arrive live in the
-> triage UI, confirm, overturn or escalate them from the keyboard, and search
-> moderated text semantically. Every item can be followed across services in
-> Grafana, models are watched for drift, and each service holds only the
+> **Version 2.0.0** (see [the release notes](docs/releases/2.0.0.md)). Content
+> flows from the producer or the API through the NLP, CV and embedding workers
+> to one reproducible verdict per item. Reviewers see verdicts arrive live in
+> the triage UI, confirm, overturn or escalate them from the keyboard, and
+> search moderated text semantically. Every item can be followed across services
+> in Grafana, models are watched for drift, and each service holds only the
 > permissions it needs. It meets its latency targets at 5 events/s on the target
 > machine. The v1 implementation was retired (ADR-0007) and remains in git
 > history. See [ROADMAP.md](ROADMAP.md).
@@ -26,7 +25,7 @@ reviewers can inspect, search semantically and correct.
 | [docs/adr/](docs/adr/README.md)                          | Architecture decision records                           |
 | [docs/security-checklist.md](docs/security-checklist.md) | Security controls, how each is verified, what is open   |
 | [docs/runbooks/](docs/runbooks/README.md)                | Startup and sizing, incidents, DLQ replay, rollback     |
-| [docs/releases/](docs/releases/2.0.0-rc.1.md)            | Release notes                                           |
+| [docs/releases/](docs/releases/2.0.0.md)                 | Release notes                                           |
 
 ## What exists today
 
@@ -108,11 +107,12 @@ With the default `.env`:
 | MinIO console                      | `http://127.0.0.1:9001` (root credentials from `.env`)                                                  |
 | Redpanda Console                   | `http://127.0.0.1:8088`; start with `COMPOSE_PROFILES=dev make up`                                      |
 
-> **Upgrading from Phase 5:** add the new variables of `.env.example` to `.env`
-> (listed in the [release notes](docs/releases/2.0.0-rc.1.md)), then `make up`.
-> **From Phase 4 or earlier:** copy the new `.env.example` over `.env` and run
-> `make clean` once. Redpanda reads its login settings only when it starts on an
-> empty volume, so the services cannot sign in to an old one.
+> **Upgrading from 2.0.0-rc.1:** set `SAFESTREAM_IMAGE_TAG=2.0.0` in `.env`,
+> then `make up`. **From Phase 5:** add the new variables of `.env.example` to
+> `.env` (listed in the [release notes](docs/releases/2.0.0-rc.1.md)), then
+> `make up`. **From Phase 4 or earlier:** copy the new `.env.example` over
+> `.env` and run `make clean` once. Redpanda reads its login settings only when
+> it starts on an empty volume, so the services cannot sign in to an old one.
 
 ### API keys and reviewer roles
 
